@@ -32,3 +32,100 @@ body {
   white-space: pre;
   pointer-events: none;
 }
+
+#hud.error {
+  color: #ff8080;
+  max-width: 70vw;
+  white-space: pre-wrap;
+}
+
+/* Frame drawn over the corner of the canvas where the Julia preview renders. */
+#julia-preview {
+  position: fixed;
+  right: 10px;
+  bottom: 10px;
+  box-sizing: border-box;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+#julia-preview.pinned {
+  border-color: #ffc040;
+}
+
+#julia-preview .label {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  margin-bottom: 4px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.55);
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  white-space: pre;
+}
+
+#toast {
+  position: fixed;
+  left: 50%;
+  top: 16px;
+  transform: translateX(-50%);
+  padding: 6px 14px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.75);
+}
+
+/* Bookmark list inside the lil-gui panel. */
+.bookmark-list {
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.bookmark {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.bookmark:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.bookmark img {
+  width: 64px;
+  height: 40px;
+  object-fit: cover;
+  border-radius: 3px;
+  flex: none;
+}
+
+.bookmark span {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bookmark button {
+  flex: none;
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: 16px;
+  cursor: pointer;
+  opacity: 0.6;
+}
+
+.bookmark button:hover {
+  opacity: 1;
+}
+
+.bookmark-empty {
+  padding: 4px 8px;
+  opacity: 0.6;
+}

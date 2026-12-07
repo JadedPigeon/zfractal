@@ -13,6 +13,17 @@ export interface ControlsOptions {
 
 const WHEEL_SENSITIVITY = 0.0018;
 
+/**
+ * True when a key press should go to a form field instead of the app:
+ * typing into text boxes. Dropdowns and checkboxes don't count, so shortcuts
+ * still work right after using them.
+ */
+export function isTypingTarget(t: EventTarget | null): boolean {
+  if (t instanceof HTMLTextAreaElement) return true;
+  if (t instanceof HTMLInputElement) return t.type !== 'checkbox' && t.type !== 'button';
+  return t instanceof HTMLElement && t.isContentEditable;
+}
+
 export function attachControls(canvas: HTMLCanvasElement, opts: ControlsOptions): () => void {
   const pointers = new Map<number, { x: number; y: number }>();
 
@@ -42,6 +53,8 @@ export function attachControls(canvas: HTMLCanvasElement, opts: ControlsOptions)
 
   const onPointerDown = (e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
+    // Take keyboard focus away from panel controls so shortcuts work.
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     canvas.setPointerCapture(e.pointerId);
     pointers.set(e.pointerId, local(e));
     canvas.classList.add('dragging');
@@ -87,7 +100,7 @@ export function attachControls(canvas: HTMLCanvasElement, opts: ControlsOptions)
   };
 
   const onKey = (e: KeyboardEvent) => {
-    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+    if (isTypingTarget(e.target)) return;
     if (e.key === 'r' || e.key === 'R') opts.onReset();
   };
 
