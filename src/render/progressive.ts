@@ -64,10 +64,11 @@ export class CostModel {
 }
 
 /**
- * Offscreen buffer for low-resolution drafts, stretched onto the canvas with
- * linear filtering.
+ * Offscreen buffer that is copied onto the canvas when ready: low-resolution
+ * drafts (stretched with linear filtering) and full-quality pictures
+ * sharpened band by band (shown all at once, so no tearing).
  */
-export class DraftTarget {
+export class OffscreenTarget {
   private tex: WebGLTexture | null = null;
   private fbo: WebGLFramebuffer | null = null;
   private size = [0, 0];

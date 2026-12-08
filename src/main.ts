@@ -14,7 +14,7 @@ import {
 import { JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
 import { atPrecisionLimit, wantsDouble } from './core/precision';
 import { pickDfGuardCached } from './render/df64probe';
-import { CostModel, DraftScaler, DraftTarget, downloadPng, renderImage, timeGpu } from './render/progressive';
+import { CostModel, DraftScaler, OffscreenTarget, downloadPng, renderImage, timeGpu } from './render/progressive';
 import { Panel, type UiOptions } from './ui/panel';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
@@ -96,9 +96,10 @@ let pinnedC: [number, number] | null = null;
 
 // While things change, the main view is drawn as a quick draft: one sample
 // per pixel, at reduced resolution if full resolution is too slow (deep
-// zooms). Once things settle it sharpens to full quality in horizontal
-// bands, one per animation frame, so the page stays responsive and no single
-// GPU job runs long enough for Windows to reset the driver.
+// zooms). Once things settle it sharpens to full quality offscreen, in
+// horizontal bands, one per animation frame, so the page stays responsive and
+// no single GPU job runs long enough for Windows to reset the driver. The
+// finished picture then replaces the draft in one go.
 
 let fullQueued = false;
 let recolorQueued = false;
@@ -110,7 +111,9 @@ const REFINE_DELAY_MS = 150;
 const REFINE_BAND_MS = 40;
 
 const draftScaler = new DraftScaler(25);
-const draftTarget = new DraftTarget(gl);
+const draftTarget = new OffscreenTarget(gl);
+/** The sharp picture builds up here, out of sight, then replaces the draft. */
+const refineTarget = new OffscreenTarget(gl);
 /** GPU cost per sample, learned from recent renders. */
 const cost = new CostModel();
 /** Resolution divisor of the draft on screen (1 = full resolution). */
@@ -184,8 +187,8 @@ function schedule() {
         previewDue = true;
       } else if (refinement) {
         refineStep();
-        // The band may have painted over the preview's corner.
-        previewDue = true;
+        // The finished picture covers the preview's corner.
+        if (!refinement) previewDue = true;
       }
       if (previewDue) renderPreview();
       if (refinement) schedule();
@@ -268,12 +271,16 @@ function refineStep() {
   const samplesPerRow = r.w * r.params.aa * r.params.aa;
   const rows = Math.min(r.top, cost.rowsFor(REFINE_BAND_MS, samplesPerRow));
   const y = r.top - rows;
-  const ms = timeGpu(gl, () =>
-    renderer.render(r.params, r.center, r.upp, { x: 0, y: 0, w: r.w, h: r.h }, palette, { x: 0, y, w: r.w, h: rows }),
-  );
+  const ms = timeGpu(gl, () => {
+    refineTarget.bind(r.w, r.h);
+    renderer.render(r.params, r.center, r.upp, { x: 0, y: 0, w: r.w, h: r.h }, palette, { x: 0, y, w: r.w, h: rows });
+  });
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   cost.update(ms, rows * samplesPerRow);
   r.top = y;
   if (r.top <= 0) {
+    // Done: swap the whole sharp picture in at once.
+    refineTarget.present(r.w, r.h);
     refinement = null;
     shownScale = 1;
   }
