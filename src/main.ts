@@ -12,6 +12,8 @@ import {
   supportsDouble,
 } from './fractals/escape/escapeRenderer';
 import { formulaInfo, shortName } from './fractals/formulas';
+import { type CompiledFormula, compileFormula } from './formula/glsl';
+import { FormulaError } from './formula/parse';
 import { type Complex, MAX_ROOTS, MIN_ROOTS } from './fractals/newton/newtonMath';
 import { type NewtonParams, NewtonRenderer } from './fractals/newton/newtonRenderer';
 import { RootOverlay } from './fractals/newton/rootOverlay';
@@ -67,6 +69,25 @@ let lastPrecision = { double: false, atLimit: false };
 const palette = createPaletteTexture(gl, state.stops);
 const refreshPalette = () => updatePaletteTexture(gl, palette, state.stops);
 
+/**
+ * The typed formula last compiled without mistakes. While the text has a
+ * mistake, the picture keeps using this one.
+ */
+let customCompiled: CompiledFormula = compileFormula('z^2 + c', '0');
+
+/** Compile the typed formula; show any mistake in the panel. True if it compiled. */
+function compileCustom(): boolean {
+  try {
+    customCompiled = compileFormula(state.customFormula, state.customStart);
+    panel.setFormulaError(null);
+    return true;
+  } catch (err) {
+    if (!(err instanceof FormulaError)) throw err;
+    panel.setFormulaError(err);
+    return false;
+  }
+}
+
 /** Shader parameters for the current state, with optional overrides. */
 function escapeParams(overrides: Partial<EscapeParams> = {}): EscapeParams {
   return {
@@ -87,6 +108,7 @@ function escapeParams(overrides: Partial<EscapeParams> = {}): EscapeParams {
     trapSize: state.trapSize,
     stripeDensity: state.stripeDensity,
     double: false,
+    custom: customCompiled,
     ...overrides,
   };
 }
@@ -404,9 +426,13 @@ function precisionNote(): string {
 function updateHud() {
   hud.classList.remove('error');
   const v = state.view;
+  const custom = state.formula === 'custom';
+  const name = custom ? `z ← ${customCompiled.source.trim()}` : formulaInfo(state.formula).label;
   const title = state.julia
-    ? `Julia (${shortName(state.formula)})  c = ${state.cRe} ${sign(state.cIm)} ${Math.abs(state.cIm)}i`
-    : formulaInfo(state.formula).label;
+    ? `Julia of ${custom ? name : shortName(state.formula)},  c = ${state.cRe} ${sign(state.cIm)} ${Math.abs(state.cIm)}i`
+    : custom && customCompiled.start.trim() !== '0'
+      ? `${name},  z₀ = ${customCompiled.start.trim()}`
+      : name;
   const lines = [
     title,
     `center  ${v.cx.toPrecision(16)}`,
@@ -456,6 +482,7 @@ function applyHash(hash: string) {
   parentView = null;
   pinnedC = null;
   refreshPalette();
+  compileCustom();
   panel.sync();
   requestRender();
 }
@@ -520,6 +547,15 @@ const panel = new Panel(state, ui, {
       refreshPalette();
     } else if (kind === 'animate') {
       if (ui.animateColors) startColorAnimation();
+    } else if (kind === 'customFormula') {
+      // Keep the current picture while the text has a mistake.
+      if (!compileCustom()) return;
+    } else if (kind === 'customPreset') {
+      state.julia = false;
+      parentView = null;
+      pinnedC = null;
+      compileCustom();
+      panel.sync();
     }
     requestRender();
   },
@@ -570,6 +606,8 @@ const panel = new Panel(state, ui, {
   },
 });
 panel.setBookmarks(loadBookmarks());
+// A typed formula from the link (if it has a mistake, the panel shows it).
+compileCustom();
 
 // ---------------------------------------------------------------- export
 

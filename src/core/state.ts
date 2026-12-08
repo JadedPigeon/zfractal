@@ -70,6 +70,12 @@ export interface AppState {
   newtonColoring: NewtonColoring;
   /** By-root coloring: how much slow convergence darkens, 0..1. */
   shading: number;
+
+  // ---- Typed formula ("Your formula")
+  /** Next z, in terms of z and c, e.g. "z^2 + c". */
+  customFormula: string;
+  /** Starting z for the main picture, in terms of c, e.g. "0". */
+  customStart: string;
 }
 
 export function defaultState(): AppState {
@@ -100,6 +106,8 @@ export function defaultState(): AppState {
     relaxIm: 0,
     newtonColoring: 'roots',
     shading: 0.5,
+    customFormula: 'z^2 + c',
+    customStart: '0',
   };
 }
 

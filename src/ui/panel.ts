@@ -9,6 +9,9 @@ import { CUSTOM, PALETTES } from '../color/palette';
 import { PaletteEditor } from '../color/paletteEditor';
 import { FORMULAS, formulaInfo } from '../fractals/formulas';
 import { MAX_ROOTS, MIN_ROOTS, ROOT_PRESETS } from '../fractals/newton/newtonMath';
+import type { FormulaError } from '../formula/parse';
+import { FORMULA_PRESETS } from '../formula/presets';
+import { FormulaEditor } from './formulaEditor';
 
 /** Panel-only settings that aren't part of the shareable state. */
 export interface UiOptions {
@@ -30,7 +33,19 @@ export interface UiOptions {
   showRoots: boolean;
 }
 
-export type ChangeKind = 'formula' | 'julia' | 'coloring' | 'palette' | 'stops' | 'params' | 'ui' | 'animate';
+export type ChangeKind =
+  | 'formula'
+  | 'julia'
+  | 'coloring'
+  | 'palette'
+  | 'stops'
+  | 'params'
+  | 'ui'
+  | 'animate'
+  /** The typed formula's text changed. */
+  | 'customFormula'
+  /** A formula preset was loaded (text and view). */
+  | 'customPreset';
 
 export interface PanelCallbacks {
   onChange: (kind: ChangeKind) => void;
@@ -58,6 +73,8 @@ export class Panel {
   private coloringCtrl: Controller;
   private cycleCtrl: Controller;
   private juliaFolder: GUI;
+  private formulaFolder: GUI;
+  private formulaEditor: FormulaEditor;
   private newtonFolder: GUI;
   private newtonColoringCtrl: Controller;
   private shadingCtrl: Controller;
@@ -88,6 +105,33 @@ export class Panel {
     const formulaOptions = Object.fromEntries(FORMULAS.map((f) => [f.label, f.key]));
     gui.add(state, 'formula', formulaOptions).name('Fractal').onChange(() => cb.onChange('formula'));
     this.powerCtrl = gui.add(state, 'power', 2, 8, 0.01).name('Power n').onChange(params);
+
+    // ---- Typed formula
+    const formula = (this.formulaFolder = gui.addFolder('Formula'));
+    const PICK_FORMULA = 'Pick one…';
+    const formulaPreset = { name: PICK_FORMULA };
+    formula
+      .add(formulaPreset, 'name', [PICK_FORMULA, ...FORMULA_PRESETS.map((p) => p.name)])
+      .name('Load preset')
+      .onChange((name: string) => {
+        const p = FORMULA_PRESETS.find((x) => x.name === name);
+        if (!p) return;
+        state.customFormula = p.formula;
+        state.customStart = p.start;
+        state.view = { ...p.view };
+        formulaPreset.name = PICK_FORMULA;
+        this.formulaEditor.refresh(true);
+        cb.onChange('customPreset');
+      });
+    this.formulaEditor = new FormulaEditor(
+      () => ({ formula: state.customFormula, start: state.customStart }),
+      (text, start) => {
+        state.customFormula = text;
+        state.customStart = start;
+        cb.onChange('customFormula');
+      },
+    );
+    formula.$children.appendChild(this.formulaEditor.element);
 
     // ---- Newton and Nova
     const newton = (this.newtonFolder = gui.addFolder('Polynomial'));
@@ -248,6 +292,8 @@ export class Panel {
     const escape = f.family === 'escape';
     const newton = s.formula === 'newton';
     this.powerCtrl.show(s.formula === 'multibrot');
+    this.formulaFolder.show(s.formula === 'custom');
+    this.formulaEditor.refresh();
     this.juliaFolder.show(f.juliaHome !== null);
     for (const c of this.juliaParams) c.enable(s.julia);
     this.iterCtrl.enable(!s.autoIter);
@@ -273,6 +319,11 @@ export class Panel {
 
     for (const c of this.gui.controllersRecursive()) c.updateDisplay();
     this.paletteEditor.refresh();
+  }
+
+  /** Show (or clear) a mistake in the typed formula. */
+  setFormulaError(err: FormulaError | null): void {
+    this.formulaEditor.showError(err);
   }
 
   /** Cheap update for the iteration count, which changes on every zoom. */

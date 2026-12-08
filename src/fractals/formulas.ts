@@ -4,7 +4,7 @@
 
 import type { View } from '../core/view';
 
-export type FormulaKey = 'mandelbrot' | 'burningShip' | 'tricorn' | 'multibrot' | 'newton' | 'nova';
+export type FormulaKey = 'mandelbrot' | 'burningShip' | 'tricorn' | 'multibrot' | 'custom' | 'newton' | 'nova';
 export type Family = 'escape' | 'newton';
 
 export interface FormulaInfo {
@@ -53,6 +53,14 @@ export const FORMULAS: FormulaInfo[] = [
     id: 3,
     home: { cx: 0, cy: 0, radius: 1.5 },
     juliaHome: JULIA_HOME,
+  },
+  {
+    key: 'custom',
+    label: 'Your formula',
+    family: 'escape',
+    id: 4,
+    home: { cx: -0.5, cy: 0, radius: 2 },
+    juliaHome: { cx: 0, cy: 0, radius: 2 },
   },
   {
     key: 'newton',

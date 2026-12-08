@@ -78,6 +78,66 @@ body {
   background: rgba(0, 0, 0, 0.75);
 }
 
+/* Typed formula editor, inside the panel. */
+.formula-editor {
+  padding: 4px 8px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.formula-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.formula-row span {
+  flex: none;
+  width: 72px;
+  color: #bbb;
+}
+
+.formula-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 5px;
+  border: 1px solid #444;
+  border-radius: 3px;
+  background: #1a1a1a;
+  color: #eee;
+  font: 12px ui-monospace, monospace;
+}
+
+.formula-row input.bad {
+  border-color: #e06060;
+}
+
+.formula-error {
+  color: #ff9090;
+  font-size: 11px;
+}
+
+.formula-error pre {
+  margin: 0 0 2px;
+  font: 11px ui-monospace, monospace;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.formula-help {
+  color: #aaa;
+  font-size: 11px;
+}
+
+.formula-help summary {
+  cursor: pointer;
+}
+
+.formula-help code {
+  color: #ddd;
+}
+
 /* Newton root markers: positioned by transform from the top-left corner. */
 .root-overlay {
   position: fixed;

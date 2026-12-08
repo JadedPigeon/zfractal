@@ -1,17 +1,18 @@
 #version 300 es
 // Escape-time fractal template. escapeRenderer.ts inserts these defines
 // right after the #version line:
-//   FORMULA   0 Mandelbrot, 1 Burning Ship, 2 Tricorn, 3 Multibrot
+//   FORMULA   0 Mandelbrot, 1 Burning Ship, 2 Tricorn, 3 Multibrot, 4 typed formula
+//             (its generated GLSL goes at the custom-code marker; see formula/glsl.ts)
 //   JULIA     0 = parameter plane (c = pixel), 1 = Julia set (z0 = pixel, c = u_c)
 //   COLORING  0 smooth iterations, 1 distance estimate, 2 orbit trap, 3 stripe average
 //   VALUES    1 = write raw Shade values (for recoloring) instead of colors
-//   DF        1 = iterate in df64 (double-float) for deep zoom; not for Multibrot
+//   DF        1 = iterate in df64 (double-float) for deep zoom; formulas 0-2 only
 //   DF_GUARD  df64 compiler-guard level (see df64.glsl)
 precision highp float;
 
 //#include df64
 
-#if DF && FORMULA != 3
+#if DF && FORMULA < 3
 #define USE_DF 1
 #else
 #define USE_DF 0
@@ -54,6 +55,27 @@ vec2 cpowr(vec2 z, float n) {
   return pow(r2, 0.5 * n) * vec2(cos(a), sin(a));
 }
 
+#if FORMULA == 4
+// ---- Complex functions for typed formulas (see formula/glsl.ts).
+vec2 cdiv(vec2 a, vec2 b) { return vec2(a.x * b.x + a.y * b.y, a.y * b.x - a.x * b.y) / dot(b, b); }
+vec2 cexp(vec2 z) { return exp(z.x) * vec2(cos(z.y), sin(z.y)); }
+vec2 clog(vec2 z) { return vec2(0.5 * log(dot(z, z)), atan(z.y, z.x)); }
+vec2 csin(vec2 z) { return vec2(sin(z.x) * cosh(z.y), cos(z.x) * sinh(z.y)); }
+vec2 ccos(vec2 z) { return vec2(cos(z.x) * cosh(z.y), -sin(z.x) * sinh(z.y)); }
+vec2 ctan(vec2 z) { return cdiv(csin(z), ccos(z)); }
+vec2 csinh(vec2 z) { return vec2(sinh(z.x) * cos(z.y), cosh(z.x) * sin(z.y)); }
+vec2 ccosh(vec2 z) { return vec2(cosh(z.x) * cos(z.y), sinh(z.x) * sin(z.y)); }
+vec2 csqrt(vec2 z) {
+  // Principal square root, without going through log/exp.
+  float r = length(z);
+  return vec2(sqrt(0.5 * (r + z.x)), (z.y < 0.0 ? -1.0 : 1.0) * sqrt(0.5 * max(r - z.x, 0.0)));
+}
+
+uniform float u_degree; // growth rate of the typed formula, for smooth coloring
+
+//#custom
+#endif
+
 vec2 iterate(vec2 z, vec2 c) {
 #if FORMULA == 0
   return csq(z) + c;
@@ -63,8 +85,10 @@ vec2 iterate(vec2 z, vec2 c) {
   return vec2(a.x * a.x - a.y * a.y, -2.0 * a.x * a.y) + c;
 #elif FORMULA == 2
   return csq(vec2(z.x, -z.y)) + c;
-#else
+#elif FORMULA == 3
   return cpowr(z, u_power) + c;
+#else
+  return customIterate(z, c);
 #endif
 }
 
@@ -108,9 +132,24 @@ mat2 jacobian(vec2 z) {
 #endif
 }
 
+/**
+ * Jacobians of one step with respect to z (Jz) and c (Jc). For the built-in
+ * formulas c is simply added, so Jc is the identity.
+ */
+void jacobians(vec2 z, vec2 c, out mat2 Jz, out mat2 Jc) {
+#if FORMULA == 4
+  customJacobians(z, c, Jz, Jc);
+#else
+  Jz = jacobian(z);
+  Jc = mat2(1.0);
+#endif
+}
+
 float degree() {
 #if FORMULA == 3
   return u_power;
+#elif FORMULA == 4
+  return u_degree;
 #else
   return 2.0;
 #endif
@@ -174,8 +213,13 @@ Shade shade(vec2 off) {
   vec2 z = p;
   vec2 c = u_c;
 #else
-  vec2 z = vec2(0.0);
   vec2 c = p;
+#if FORMULA == 4
+  mat2 J0; // dz0/dc, for distance coloring
+  vec2 z = customStart(c, J0);
+#else
+  vec2 z = vec2(0.0);
+#endif
 #endif
 #endif
 
@@ -194,6 +238,8 @@ Shade shade(vec2 off) {
   // Derivative of z with respect to the pixel's position.
 #if JULIA
   mat2 J = mat2(1.0);
+#elif FORMULA == 4
+  mat2 J = J0;
 #else
   mat2 J = mat2(0.0);
 #endif
@@ -208,10 +254,12 @@ Shade shade(vec2 off) {
   int i = 0;
   for (; i < u_maxIter; i++) {
 #if COLORING == 1
+    mat2 Jz, Jc;
+    jacobians(z, c, Jz, Jc);
 #if JULIA
-    J = jacobian(z) * J;
+    J = Jz * J;
 #else
-    J = jacobian(z) * J + mat2(1.0);
+    J = Jz * J + Jc;
 #endif
 #endif
 #if USE_DF

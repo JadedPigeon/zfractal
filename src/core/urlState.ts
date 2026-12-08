@@ -53,6 +53,10 @@ export function encodeState(s: AppState): string {
   }
   if (s.coloring === 'stripe') q.set('sd', String(s.stripeDensity));
 
+  if (s.formula === 'custom') {
+    q.set('fx', s.customFormula);
+    if (s.customStart !== d.customStart) q.set('z0', s.customStart);
+  }
   if (formulaInfo(s.formula).family === 'newton') {
     q.set('rt', encodeRoots(s.roots));
     if (s.relaxRe !== 1 || s.relaxIm !== 0) {
@@ -73,6 +77,10 @@ export function decodeState(hash: string, base: AppState): AppState {
     if (raw === null || raw.trim() === '') return fallback;
     const n = Number(raw);
     return Number.isFinite(n) && ok(n) ? n : fallback;
+  };
+  const text = (k: string, fallback: string) => {
+    const raw = q.get(k);
+    return raw !== null && raw.trim() !== '' && raw.length <= MAX_FORMULA_LENGTH ? raw : fallback;
   };
   const f = q.get('f');
   const it = q.get('it');
@@ -129,5 +137,11 @@ export function decodeState(hash: string, base: AppState): AppState {
     relaxIm: num('ai', base.relaxIm),
     newtonColoring: oneOf<NewtonColoring>(NEWTON_COLORINGS, q.get('nc')) ?? base.newtonColoring,
     shading: num('sh', base.shading, (n) => n >= 0),
+    // Kept as typed; a formula that doesn't parse is reported in the panel.
+    customFormula: text('fx', base.customFormula),
+    customStart: text('z0', base.customStart),
   };
 }
+
+/** Longest typed formula accepted from a link. */
+const MAX_FORMULA_LENGTH = 500;

@@ -14,6 +14,7 @@ import {
 import { split64 } from '../../render/df64';
 import { FULLSCREEN_VS, type Rect, createProgram, drawFullscreen, uniformGetter } from '../../render/gl';
 import { buildShader } from '../../render/shaderIncludes';
+import type { CompiledFormula } from '../../formula/glsl';
 import { type FormulaKey, formulaInfo } from '../formulas';
 import fragTemplate from './escape.frag.glsl?raw';
 import recolorSrc from './recolor.frag.glsl?raw';
@@ -37,10 +38,12 @@ export interface EscapeParams {
   trapSize: number;
   stripeDensity: number;
   /**
-   * Iterate in df64 (double-float) for deep zoom. Ignored for Multibrot, and
-   * when no df64 guard level works on this GPU (see dfGuard).
+   * Iterate in df64 (double-float) for deep zoom. Ignored for Multibrot and
+   * typed formulas, and when no df64 guard level works on this GPU (see dfGuard).
    */
   double: boolean;
+  /** The typed formula; required when formula is 'custom'. */
+  custom: CompiledFormula | null;
 }
 
 interface Compiled {
@@ -50,11 +53,13 @@ interface Compiled {
 
 /** Formulas with a df64 version in the shader (see iterateDF). */
 export function supportsDouble(formula: FormulaKey): boolean {
-  return formulaInfo(formula).family === 'escape' && formula !== 'multibrot';
+  return formulaInfo(formula).family === 'escape' && formula !== 'multibrot' && formula !== 'custom';
 }
 
 export class EscapeRenderer {
   private programs = new Map<string, Compiled>();
+  /** GLSL of the typed formula the cached 'custom:' programs were built with. */
+  private customGlsl = '';
   private vao: WebGLVertexArrayObject;
   /**
    * df64 guard level that works on this GPU (from the df64 probe), or null if
@@ -74,10 +79,24 @@ export class EscapeRenderer {
 
   private program(params: EscapeParams, values: boolean): Compiled {
     const df = this.usesDouble(params);
+    const custom = params.formula === 'custom';
+    if (custom && !params.custom) throw new Error('No formula has been typed in yet');
+    if (custom && params.custom!.glsl !== this.customGlsl) {
+      // A new typed formula: the old one's programs won't be needed again.
+      for (const [key, p] of this.programs) {
+        if (key.startsWith('custom:')) {
+          this.gl.deleteProgram(p.prog);
+          this.programs.delete(key);
+        }
+      }
+      this.customGlsl = params.custom!.glsl;
+    }
     const key = `${params.formula}:${params.julia}:${params.coloring}:${values}:${df}`;
     let p = this.programs.get(key);
     if (!p) {
-      const src = buildShader(fragTemplate, {
+      // The marker is a line of its own in the template.
+      const template = custom ? fragTemplate.replace(/^\/\/#custom$/m, () => params.custom!.glsl) : fragTemplate;
+      const src = buildShader(template, {
         FORMULA: formulaInfo(params.formula).id,
         JULIA: params.julia ? 1 : 0,
         COLORING: COLORING_IDS[params.coloring],
@@ -207,6 +226,7 @@ export class EscapeRenderer {
     gl.uniform1i(u('u_maxIter'), params.maxIter);
     gl.uniform2f(u('u_c'), params.c[0], params.c[1]);
     gl.uniform1f(u('u_power'), params.power);
+    gl.uniform1f(u('u_degree'), params.custom?.degree ?? 2);
     gl.uniform1i(u('u_aa'), Math.max(1, Math.round(params.aa)));
 
     gl.uniform1f(u('u_colorScale'), params.colorScale);

@@ -8,6 +8,7 @@ import { COLORINGS, type Coloring, defaultState } from './core/state';
 import { unitsPerPixel } from './core/view';
 import { DF_GUARDS, DF_TOL, ORBIT_TOL, probeDf64 } from './render/df64probe';
 import { CostModel, renderImage } from './render/progressive';
+import { compileFormula } from './formula/glsl';
 import { type EscapeParams, EscapeRenderer, supportsDouble } from './fractals/escape/escapeRenderer';
 import { ESCAPE_FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/formulas';
 import { type Complex, newtonBasin, rootsOfUnity } from './fractals/newton/newtonMath';
@@ -121,6 +122,18 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
     const e = gl.getError();
     if (e !== gl.NO_ERROR) fail(`WebGL error 0x${e.toString(16)}`);
   };
+  /** Pass if at most `allowed` (a fraction) of pixels differ noticeably. */
+  const compareImages = (a: Uint8Array, b: Uint8Array, allowed: number) => {
+    let differing = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      const d = Math.max(...[0, 1, 2].map((k) => Math.abs(a[i + k] - b[i + k])));
+      if (d > 8) differing++;
+    }
+    const share = differing / (W * H);
+    const msg = `${(share * 100).toFixed(1)}% of pixels differ noticeably (allowed ${allowed * 100}%)`;
+    if (share > allowed) fail(msg);
+    return msg;
+  };
   const distinctColors = (px: Uint8Array) => {
     const set = new Set<number>();
     for (let i = 0; i < px.length; i += 4) set.add((px[i] << 16) | (px[i + 1] << 8) | px[i + 2]);
@@ -147,6 +160,7 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
       trapSize: 0.5,
       stripeDensity: 5,
       double: false,
+      custom: formula === 'custom' ? compileFormula('z^2 + c', '0') : null,
     };
     return { params, center: [view.cx, view.cy] as [number, number], upp: unitsPerPixel(view, W, H) };
   };
@@ -210,15 +224,7 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
           // (plane) and 11.8% (Julia) of pixels change between 64-bit and
           // float32 math, almost all of them never escaping.
           const allowed = f.key === 'burningShip' && coloring === 'trap' ? 0.18 : 0.03;
-          let differing = 0;
-          for (let i = 0; i < dbl.length; i += 4) {
-            const d = Math.max(...[0, 1, 2].map((k) => Math.abs(dbl[i + k] - single[i + k])));
-            if (d > 8) differing++;
-          }
-          const share = differing / (W * H);
-          const msg = `${(share * 100).toFixed(1)}% of pixels differ noticeably (allowed ${allowed * 100}%)`;
-          if (share > allowed) fail(msg);
-          return msg;
+          return compareImages(dbl, single, allowed);
         });
       }
     }
@@ -303,6 +309,80 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
       }
       if (maxDiff > RECOLOR_TOLERANCE) fail(`banded image differs by up to ${maxDiff}`);
       return `${bands} bands, max difference ${maxDiff}`;
+    });
+  }
+
+  // ---- Typed formulas
+  // The built-in fractals, typed in, must give the same pictures. Distance
+  // coloring checks the generated derivatives too.
+  const typedTwins: [FormulaKey, string][] = [
+    ['mandelbrot', 'z^2 + c'],
+    // The same, through the product and quotient rules instead of the power rule.
+    ['mandelbrot', 'z*z + c'],
+    ['mandelbrot', 'z^2 (z + 2) / (z + 2) + c'], // (not z^3/z: that's 0/0 at the start, z = 0)
+    ['burningShip', 'conj(abs(z)^2) + c'], // the app's upright (mirrored) ship
+    ['tricorn', 'conj(z)^2 + c'],
+  ];
+  for (const [builtin, text] of typedTwins) {
+    for (const julia of [false, true]) {
+      for (const coloring of Object.values(COLORINGS)) {
+        await test(`typed "${text}" matches ${builtin}: ${julia ? 'julia' : 'plane'} ${coloring}`, () => {
+          const { params, center, upp } = setup(builtin, julia, coloring);
+          renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+          const expected = read();
+          const typed = { ...params, formula: 'custom' as const, custom: compileFormula(text, '0') };
+          renderer.render(typed, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+          checkGl();
+          return compareImages(read(), expected, 0.03);
+        });
+      }
+    }
+  }
+
+  // Derivatives with respect to c: z^2 + 2c at half the scale is the same
+  // picture as the Mandelbrot set, distance estimate included.
+  for (const coloring of ['smooth', 'distance'] as const) {
+    await test(`typed "z^2 + 2c" at half scale matches mandelbrot: ${coloring}`, () => {
+      const { params, center, upp } = setup('mandelbrot', false, coloring);
+      renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+      const expected = read();
+      const typed = { ...params, formula: 'custom' as const, custom: compileFormula('z^2 + 2c', '0') };
+      renderer.render(typed, [center[0] / 2, center[1] / 2], upp / 2, { x: 0, y: 0, w: W, h: H }, palette);
+      checkGl();
+      return compareImages(read(), expected, 0.03);
+    });
+  }
+
+  // Starting value and its derivative: starting at z0 = c is the Mandelbrot
+  // orbit one step ahead, so with one fewer iteration and the palette shifted
+  // back one step it's the same picture.
+  await test('typed start z0 = c matches mandelbrot one step ahead: distance', () => {
+    const { params, center, upp } = setup('mandelbrot', false, 'distance');
+    renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+    const expected = read();
+    const typed = {
+      ...params,
+      formula: 'custom' as const,
+      custom: compileFormula('z^2 + c', 'c'),
+      maxIter: params.maxIter - 1,
+      colorOffset: params.colorOffset + params.colorScale,
+    };
+    renderer.render(typed, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+    checkGl();
+    return compareImages(read(), expected, 0.03);
+  });
+
+  // Every function and operator compiles and draws something.
+  const everything = 'sin(z) + cos(c) - tan(z/4) * sinh(c) / cosh(z) + exp(-mag(z)) + log(c + 3) + sqrt(z) + abs(z)^2 + conj(z)^2.5 + re(z)*im(c) + z^c + 0.1i';
+  for (const coloring of Object.values(COLORINGS)) {
+    await test(`typed formula with every function renders: ${coloring}`, () => {
+      const { params, center, upp } = setup('custom', false, coloring);
+      params.custom = compileFormula(everything, 'c/2');
+      renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+      checkGl();
+      const n = distinctColors(read());
+      if (n < MIN_DISTINCT_COLORS) fail(`image looks blank (${n} distinct colors)`);
+      return `${n} distinct colors`;
     });
   }
 

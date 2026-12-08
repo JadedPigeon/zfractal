@@ -50,6 +50,31 @@ test('app loads and renders without errors', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test('typing a formula shows mistakes and renders valid ones', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+
+  await page.goto('/#f=custom');
+  const hud = page.locator('#hud');
+  await expect(hud).toContainText('z ← z^2 + c');
+  const box = page.locator('.formula-row input').first();
+
+  await box.fill('z^2 + sni(c)');
+  await expect(page.locator('.formula-error')).toContainText("Unknown function 'sni'");
+  await expect(hud).toContainText('z ← z^2 + c'); // still the last good formula
+
+  await box.fill('z^3 + c^2 - 0.4');
+  await expect(page.locator('.formula-error')).toBeHidden();
+  await expect(hud).toContainText('z ← z^3 + c^2 - 0.4');
+  await expect(hud).not.toHaveClass(/error/);
+  await expect.poll(() => decodeURIComponent(page.url())).toContain('fx=z^3+++c^2+-+0.4');
+
+  expect(errors).toEqual([]);
+});
+
 test('Export PNG downloads a screen-size PNG', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));

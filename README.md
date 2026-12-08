@@ -16,11 +16,18 @@ find as a link, a bookmark or a high-resolution PNG.
   method. Up to 8 roots, dragged directly on the picture, with a complex
   relaxation factor.
 - **Nova:** Newton's method plus c, with its own Julia sets.
-- Planned: your own formulas, IFS (chaos game) and L-systems.
+- **Your own formulas:** type the next z in terms of z and c, e.g.
+  `z^2 + sin(c)/c` or `abs(re(z^2)) + i*im(z^2) + c`, plus an optional
+  starting value. It compiles to a shader as you type, mistakes are pointed
+  out under the box, and every coloring mode works, distance estimation
+  included (the derivatives are generated with the formula). Presets include
+  Celtic, Perpendicular Burning Ship, Lambda, Magnet I and Sine.
+- Planned: IFS (chaos game) and L-systems.
 
 **Deep zoom**
 - Switches automatically from 32-bit floats to double-float ("df64") math
-  past about 10⁵x, which stays sharp to about 10¹³x.
+  past about 10⁵x, which stays sharp to about 10¹³x. (Mandelbrot, Burning
+  Ship and Tricorn; the others stay in 32-bit floats, good to about 10⁵x.)
 - Some graphics drivers (Direct3D, which Firefox and Chrome use on Windows)
   silently break df64 math. The app tests this on startup and picks a
   formulation that survives the driver.
@@ -81,7 +88,8 @@ npm run test:e2e  # browser tests in headless Firefox
 http://localhost:5173/selftest.html. It compiles and renders every shader
 variant on your own GPU and checks that the render paths agree with each
 other and with reference calculations on the CPU (for example, that Newton
-basins land on the same roots, and that df64 math reaches double precision).
+basins land on the same roots, that df64 math reaches double precision, and
+that typed versions of the built-in fractals draw the same pictures).
 The headless browser tests use software rendering, so this page is the one
 that catches graphics-driver quirks.
 
@@ -98,6 +106,7 @@ src/
   fractals/formulas.ts  the list of fractals
   fractals/escape/      escape-time shader and renderer (incl. df64 deep zoom)
   fractals/newton/      Newton/Nova shader, renderer, root markers, CPU reference
+  formula/              parser and GLSL generator for typed formulas, presets
   render/               WebGL helpers, df64 math, driver probe, progressive rendering
   ui/panel.ts           the side panel
   selftest.ts           the GPU self-test page

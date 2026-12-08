@@ -59,6 +59,16 @@ describe('URL state', () => {
     expect(decodeState(encodeState(s), defaultState())).toEqual(s);
   });
 
+  it('round-trips a typed formula, including symbols that need escaping', () => {
+    const s: AppState = {
+      ...defaultState(),
+      formula: 'custom',
+      customFormula: 'z^2 + sin(c)/c - 0.3i & #?=',
+      customStart: 'c/2 + 1',
+    };
+    expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+  });
+
   it("starts at the fractal's home view when the link has no view", () => {
     expect(decodeState('#f=newton', defaultState()).view).toEqual({ cx: 0, cy: 0, radius: 1.5 });
     expect(decodeState('#f=burningShip', defaultState()).view).toEqual({ cx: -0.4, cy: 0.45, radius: 1.2 });
