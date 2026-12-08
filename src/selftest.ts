@@ -655,17 +655,22 @@ async function runIfs(
   await test('IFS export (worker, CPU colors) matches the screen (GPU colors)', async () => {
     const t: ToneSettings = { brightness: 1.2, gamma: 2, offset: 0.4, background: [10, 30, 50] };
     const s = spec({ maps: ifsPreset('Heighway dragon')!.maps, autoWeights: true });
-    const msgs = await runWorker({ type: 'job', id: 4, mode: 'export', spec: s, tone: t, palette: paletteData, points: 500_000 });
+    // Enough points to take several slices of work on any machine, so
+    // progress gets reported along the way.
+    const points = 6_000_000;
+    const msgs = await runWorker({ type: 'job', id: 4, mode: 'export', spec: s, tone: t, palette: paletteData, points });
     const last = msgs.at(-1)!;
     if (last.type !== 'image') fail(`expected an image, got ${last.type}`);
-    if (!msgs.some((m) => m.type === 'progress')) fail('no progress reports');
-    const acc = accumulate(s, 500_000);
+    const progress = msgs.flatMap((m) => (m.type === 'progress' ? [m.progress] : []));
+    if (progress.length < 3) fail(`only ${progress.length} progress reports`);
+    if (progress.some((p, i) => i > 0 && p < progress[i - 1])) fail(`progress went backwards: ${progress.join(', ')}`);
+    const acc = accumulate(s, points);
     tone.upload(acc, W, H);
     tone.draw(pixelView(s), pixelView(s), whitePoint(acc), t, palette, { x: 0, y: 0, w: W, h: H });
     checkGl();
     const { worst, where } = maxDiff(read(), last.rgba);
     if (worst > TONE_TOLERANCE) fail(`differs by ${worst} at pixel ${where}`);
-    return `max difference ${worst}`;
+    return `max difference ${worst}, ${progress.length} progress reports`;
   });
 
   await test('IFS view: a quick draft first, then a full picture that finishes by itself', async () => {

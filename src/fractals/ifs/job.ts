@@ -3,8 +3,10 @@
 // this file decides when a job shows a picture and when it stops, and has
 // no worker or DOM code so it can be tested directly.
 //
-//  - draft:  a quick picture while things move: about DRAFT_MS of work,
-//            one frame, done.
+//  - draft:  a quick, low-resolution picture while things move: the first
+//            frame after about DRAFT_MS of work; then, if nothing replaces
+//            it (the pointer holds still), it keeps sharpening like a full
+//            job, at its own resolution.
 //  - full:   the settled picture. The first frame comes once it's at least
 //            as good as a draft, then a new frame each time the work done
 //            doubles (each whole, never half drawn), until frames stop
@@ -39,6 +41,8 @@ interface Stats {
   id: number;
   /** Steps taken so far. */
   points: number;
+  /** Time spent on them, in ms (for speed estimates). */
+  work: number;
   /** Mean change since the previous frame (Infinity for the first). */
   change: number;
   /** Finished because the picture stopped changing. */
@@ -88,27 +92,35 @@ export interface Limits {
   converged: number;
 }
 
-/** Work for one draft. At half resolution this beats a full frame of 4x the work. */
+/** Work before a draft's first frame. */
 export const DRAFT_MS = 20;
 
 export const LIMITS: Record<JobMode, Limits> = {
-  draft: { firstMs: DRAFT_MS, maxMs: DRAFT_MS, converged: Infinity },
+  draft: { firstMs: DRAFT_MS, maxMs: 3_000, converged: 0.006 },
   full: { firstMs: 120, maxMs: 12_000, converged: 0.006 },
   export: { firstMs: 250, maxMs: 90_000, converged: 0.004 },
 };
 
 /** Steps between clock checks (about a millisecond). */
 const CHUNK = 1 << 16;
+/**
+ * At most this many chunks per slice, so the worker still looks for a newer
+ * job often if the browser's clock is coarse (privacy settings can round
+ * it to 16 or 100 ms).
+ */
+const MAX_CHUNKS = 12;
 
 export class Job {
   readonly chaos: Accumulator;
   done = false;
   /** Work so far, in ms (time spent stepping, not reporting). */
   work = 0;
-  private meter: ChangeMeter | null;
+  private meter: ChangeMeter;
   private nextFrame: number;
   private firstChange = Infinity;
   private lastChange = Infinity;
+  /** Highest progress reported, so the bar never goes backwards. */
+  private reported = 0;
   private limits: Limits;
 
   constructor(
@@ -119,7 +131,7 @@ export class Job {
     this.chaos = new Accumulator(req.spec);
     this.limits = limits ?? LIMITS[req.mode];
     this.nextFrame = this.limits.firstMs;
-    this.meter = req.mode === 'draft' ? null : new ChangeMeter(req.spec.width * req.spec.height);
+    this.meter = new ChangeMeter(req.spec.width * req.spec.height);
   }
 
   /** Work for about `ms` milliseconds; returns the messages to send. */
@@ -127,7 +139,7 @@ export class Job {
     const out: WorkerMessage[] = [];
     const t0 = this.now();
     const fixed = this.req.points;
-    while (!this.done && this.now() - t0 < ms) {
+    for (let chunks = 0; !this.done && chunks < MAX_CHUNKS && this.now() - t0 < ms; chunks++) {
       const n = fixed !== undefined ? Math.min(CHUNK, fixed - this.chaos.points) : CHUNK;
       const s = this.now();
       this.chaos.run(n);
@@ -141,13 +153,13 @@ export class Job {
   private report(): WorkerMessage {
     const { req, chaos, limits } = this;
     const white = whitePoint(chaos.acc);
-    const change = this.meter ? this.meter.update(chaos.acc, white) : Infinity;
+    const change = this.meter.update(chaos.acc, white);
     if (Number.isFinite(change) && !Number.isFinite(this.firstChange)) this.firstChange = change;
     this.lastChange = change;
     const converged = change < limits.converged;
-    this.done = req.points !== undefined || req.mode === 'draft' || converged || this.work >= limits.maxMs;
+    this.done = req.points !== undefined || converged || this.work >= limits.maxMs;
     this.nextFrame = Math.min(2 * this.nextFrame, limits.maxMs);
-    const stats: Stats = { id: req.id, points: chaos.points, change, converged, done: this.done };
+    const stats: Stats = { id: req.id, points: chaos.points, work: this.work, change, converged, done: this.done };
 
     const { width, height } = req.spec;
     if (req.mode === 'export') {
@@ -159,7 +171,11 @@ export class Job {
     return { type: 'frame', ...stats, mode: req.mode, acc: chaos.acc.slice(), width, height, white, spec: req.spec };
   }
 
-  /** Rough share done: by time, or by how far the change has dropped toward the goal. */
+  /**
+   * Rough share done: by time, or by how far the change has dropped toward
+   * the goal. The change wobbles from frame to frame, so this only ever
+   * goes up.
+   */
   private progress(): ProgressMessage {
     const { limits } = this;
     let p = this.work / limits.maxMs;
@@ -168,14 +184,16 @@ export class Job {
       p = Math.max(p, byChange);
     }
     if (this.req.points) p = this.chaos.points / this.req.points;
+    this.reported = Math.max(this.reported, Math.min(0.99, p));
     return {
       type: 'progress',
       id: this.req.id,
       points: this.chaos.points,
+      work: this.work,
       change: this.lastChange,
       converged: false,
       done: false,
-      progress: Math.min(0.99, Math.max(0, p)),
+      progress: this.reported,
     };
   }
 }

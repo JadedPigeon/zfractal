@@ -128,25 +128,32 @@ export class MapOverlay {
       h.setAttribute('transform', `translate(${x.toFixed(1)} ${y.toFixed(1)})`);
       h.style.fill = host.colorOf(sel);
     });
-    // Handles above the shapes.
-    for (const h of this.handles) this.element.append(h);
+    // The handles stay where they are in the document (after the shapes, so
+    // on top): moving an element drops its pointer capture mid-drag.
   }
 
+  /**
+   * A handle: its visible mark plus a bigger invisible circle that catches
+   * the pointer, so it's easy to grab.
+   */
   private makeHandle(kind: HandleKind, title: string): SVGElement {
-    let h: SVGElement;
+    const h = el('g', `map-handle${kind === 'turn' ? ' turn' : kind === 'move' ? ' move' : ''}`);
+    let mark: SVGElement;
     if (kind === 'turn') {
-      h = el('polygon', 'map-handle turn');
-      h.setAttribute('points', '0,-8 8,0 0,8 -8,0');
+      mark = el('polygon', 'mark');
+      mark.setAttribute('points', '0,-8 8,0 0,8 -8,0');
     } else if (kind === 'move') {
-      h = el('rect', 'map-handle move');
-      Object.entries({ x: -6, y: -6, width: 12, height: 12 }).forEach(([k, v]) => h.setAttribute(k, String(v)));
+      mark = el('rect', 'mark');
+      Object.entries({ x: -6, y: -6, width: 12, height: 12 }).forEach(([k, v]) => mark.setAttribute(k, String(v)));
     } else {
-      h = el('circle', 'map-handle');
-      h.setAttribute('r', '6');
+      mark = el('circle', 'mark');
+      mark.setAttribute('r', '6');
     }
+    const hit = el('circle', 'hit');
+    hit.setAttribute('r', '14');
     const t = el('title', '');
     t.textContent = title;
-    h.append(t);
+    h.append(hit, mark, t);
 
     let grab: [number, number] | null = null;
     let k = 0;
@@ -179,6 +186,7 @@ export class MapOverlay {
     };
     h.addEventListener('pointerup', end);
     h.addEventListener('pointercancel', end);
+    h.addEventListener('lostpointercapture', end);
     h.addEventListener('wheel', (e) => this.host.onWheel(e as WheelEvent), { passive: false });
     this.element.append(h);
     return h;

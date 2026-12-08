@@ -128,8 +128,19 @@ test('IFS: draws until finished; dragging a map edits it and the link', async ({
   const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
   await page.mouse.move(x, y);
   await page.mouse.down();
-  for (let i = 1; i <= 5; i++) await page.mouse.move(x + 6 * i, y - 3 * i);
+  // Big, quick steps: the pointer runs ahead of the handle, so this only
+  // works if the handle keeps hold of the pointer (pointer capture).
+  for (let i = 1; i <= 6; i++) {
+    await page.mouse.move(x + 30 * i, y - 15 * i);
+    await page.waitForTimeout(30);
+  }
   await page.mouse.up();
+  await expect
+    .poll(async () => {
+      const b = (await handle.boundingBox())!;
+      return Math.hypot(b.x + b.width / 2 - (x + 180), b.y + b.height / 2 - (y - 90));
+    })
+    .toBeLessThan(2);
   await expect(hud).toContainText('finished', { timeout: 60_000 });
   await expect(hud).not.toHaveClass(/error/);
   // The first map moved (the dragon's first map starts centered at -0.373885, 0.160246);

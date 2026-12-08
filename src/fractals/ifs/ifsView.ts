@@ -1,12 +1,14 @@
 // The IFS picture on screen: hands chaos-game jobs to a Web Worker and shows
 // the frames it sends back, tone mapped on the GPU.
 //
-// While things change, each change asks for a quick half-resolution draft;
-// requests that come in while a draft is being made are merged into the next
-// one, so drafts go at the worker's pace. Once things settle, a full job
-// takes over; its frames replace the picture whole as it sharpens, and it
-// stops by itself when the picture stops changing. Until a new frame
-// arrives, the last one is shown moved and scaled to the current view.
+// While things change, each change asks for a quick low-resolution draft,
+// sized from the measured speed so it has a few points per pixel (sparser
+// drafts flicker). Requests that come in before a draft's first frame are
+// merged into the next one, so drafts go at the worker's pace; a draft left
+// alone keeps sharpening. Once things settle, a full job takes over; its
+// frames replace the picture whole as it sharpens, and it stops by itself
+// when the picture stops changing. Until a new frame arrives, the last one
+// is shown moved and scaled to the current view.
 //
 // Tone settings (palette, brightness, gamma, background) never need a new
 // job: they only change how the stored frame is drawn.
@@ -14,7 +16,7 @@
 import type { Rect } from '../../render/gl';
 import { FULLSCREEN_VS, createProgram, drawFullscreen, uniformGetter } from '../../render/gl';
 import { type ChaosSpec, RANGE, type ToneSettings } from './chaos';
-import type { FrameMessage, JobMode, JobRequest, WorkerMessage } from './job';
+import { DRAFT_MS, type FrameMessage, type JobMode, type JobRequest, type WorkerMessage } from './job';
 import fragSrc from './ifs.frag.glsl?raw';
 
 /** A picture's place in the plane, in device pixels. */
@@ -112,8 +114,19 @@ export interface IfsStatus {
   phase: 'none' | 'draft' | 'refining' | 'finished' | 'stopped';
 }
 
-/** Canvases smaller than this get full-resolution drafts. */
-const SMALL = 400_000;
+/** Points per pixel a draft's first frame aims for. */
+const DRAFT_DENSITY = 3;
+/** Most a draft's width and height are divided by. */
+const MAX_DRAFT_SCALE = 8;
+
+/**
+ * How much smaller than w x h a draft should be so that `pointsPerDraft`
+ * points give about DRAFT_DENSITY per pixel (1 = full size).
+ */
+export function draftScale(w: number, h: number, pointsPerDraft: number): number {
+  const pixels = pointsPerDraft / DRAFT_DENSITY;
+  return Math.min(MAX_DRAFT_SCALE, Math.max(1, Math.sqrt((w * h) / pixels)));
+}
 
 const keyOf = (s: ChaosSpec) => JSON.stringify(s);
 
@@ -122,6 +135,8 @@ interface Sent {
   mode: JobMode;
   /** Key of the full-size picture it's for (drafts included). */
   key: string;
+  /** It has sent at least one frame. */
+  framed: boolean;
 }
 
 export class IfsView {
@@ -152,8 +167,8 @@ export class IfsView {
     const key = keyOf(spec);
     this.latest = spec;
     if (this.current ? this.current.key === key : this.completed?.key === key) return;
-    if (this.current?.mode === 'draft') {
-      // Wait for that draft, then draw the newest request.
+    if (this.current?.mode === 'draft' && !this.current.framed) {
+      // Wait for that draft's first frame, then draw the newest request.
       this.draftPending = true;
       return;
     }
@@ -205,10 +220,13 @@ export class IfsView {
     return this.current !== null;
   }
 
+  /** Measured chaos-game speed, points per ms (a guess until the first frame). */
+  private rate = 25_000;
+
   private sendDraft() {
     const spec = this.latest!;
     const { width: w, height: h } = spec;
-    const scale = w * h > SMALL ? 2 : 1;
+    const scale = draftScale(w, h, this.rate * DRAFT_MS);
     const dw = Math.max(1, Math.round(w / scale));
     const dh = Math.max(1, Math.round(h / scale));
     this.draftPending = false;
@@ -217,7 +235,7 @@ export class IfsView {
 
   private send(mode: JobMode, spec: ChaosSpec, key: string) {
     const id = this.nextId++;
-    this.current = { id, mode, key };
+    this.current = { id, mode, key, framed: false };
     const req: JobRequest = { type: 'job', id, mode, spec };
     this.ensureWorker().postMessage(req);
   }
@@ -245,12 +263,14 @@ export class IfsView {
     if (msg.type !== 'frame') return;
     this.frame = msg;
     this.tone.upload(msg.acc, msg.width, msg.height);
+    if (msg.work > 0) this.rate = 0.7 * this.rate + 0.3 * (msg.points / msg.work);
+    this.current.framed = true;
     if (msg.done) {
       // Remembered, so asking for the same picture again doesn't start over.
       this.completed = this.current;
       this.current = null;
-      if (this.draftPending) this.sendDraft();
     }
+    if (this.draftPending) this.sendDraft();
     this.onFrame();
   }
 }

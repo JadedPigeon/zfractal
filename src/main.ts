@@ -289,7 +289,13 @@ function requestRender() {
 
 function startRefinement() {
   if (isIfs()) {
-    ifsView.settle();
+    // Not while a button is held: a pause mid-drag would swap between the
+    // sharp picture and drafts. The draft sharpens on its own meanwhile.
+    if (mapOverlay.isDragging || canvas.classList.contains('dragging')) {
+      refineTimer = window.setTimeout(startRefinement, REFINE_DELAY_MS);
+    } else {
+      ifsView.settle();
+    }
     return;
   }
   // Nothing to gain if the draft was already full resolution without AA.

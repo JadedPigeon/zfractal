@@ -34,7 +34,18 @@ import {
   stretch,
   turnCorner,
 } from '../src/fractals/ifs/ifsMath';
-import { Job, type JobRequest, type Limits } from '../src/fractals/ifs/job';
+import { DRAFT_MS, Job, type JobRequest, type Limits } from '../src/fractals/ifs/job';
+import { draftScale } from '../src/fractals/ifs/ifsView';
+
+describe('draft size', () => {
+  it('aims for about 3 points per pixel, between full size and 1/8', () => {
+    // 1920 x 1080 with 0.5M points per draft: ~167k pixels, about 1/3.5 each way.
+    const s = draftScale(1920, 1080, 500_000);
+    expect((1920 * 1080) / (s * s)).toBeCloseTo(500_000 / 3, -2);
+    expect(draftScale(200, 100, 500_000)).toBe(1);
+    expect(draftScale(3840, 2160, 1000)).toBe(8);
+  });
+});
 
 const sierpinski = ifsPreset('Sierpinski triangle')!;
 const fern = ifsPreset('Barnsley fern')!;
@@ -385,12 +396,42 @@ describe('chaos-game jobs', () => {
   };
   const req = (over: Partial<JobRequest> = {}): JobRequest => ({ type: 'job', id: 7, mode: 'full', spec: spec(), ...over });
 
-  it('a draft sends one frame and is done', () => {
+  it('a draft sends its first frame after DRAFT_MS of work, then keeps sharpening', () => {
     const job = new Job(req({ mode: 'draft' }), fakeClock());
-    const msgs = job.slice(1000);
-    expect(msgs).toHaveLength(1);
-    expect(msgs[0]).toMatchObject({ type: 'frame', id: 7, mode: 'draft', done: true, width: 64, height: 64 });
+    let first: ReturnType<Job['slice']> = [];
+    while (first.length === 0) first = job.slice(5);
+    expect(first).toHaveLength(1);
+    expect(first[0]).toMatchObject({ type: 'frame', id: 7, mode: 'draft', done: false, width: 64, height: 64 });
+    expect((first[0] as { work: number }).work).toBeGreaterThanOrEqual(DRAFT_MS);
+    const rest = [];
+    while (!job.done) rest.push(...job.slice(50));
+    expect(rest.length).toBeGreaterThan(0);
+    expect(rest.at(-1)).toMatchObject({ mode: 'draft', done: true });
+  });
+
+  it('checks for newer jobs every few chunks, even if the clock is coarse', () => {
+    // A clock that never moves: only the chunk cap ends the slice.
+    const job = new Job(req(), () => 0);
+    job.slice(10);
+    expect(job.chaos.points).toBeGreaterThan(0);
+    expect(job.chaos.points).toBeLessThanOrEqual(12 * (1 << 16));
+  });
+
+  it("export progress never goes backwards, even when the picture's change wobbles", () => {
+    const palette = paletteTextureData(presetStops('Fire')!);
+    const limits: Limits = { firstMs: 2, maxMs: 1e6, converged: 0.001 };
+    const job = new Job(req({ mode: 'export', tone: TONE, palette }), fakeClock(), limits);
+    // Script the measured change per snapshot: it drops, then jumps back up
+    // (as it does in real pictures), then drops below the goal.
+    const changes = [Infinity, 0.1, 0.05, 0.08, 0.02, 0.04, 0.0005];
+    (job as unknown as { meter: { update: () => number } }).meter = { update: () => changes.shift() ?? 0 };
+    const progress: number[] = [];
+    for (let i = 0; i < 1000 && !job.done; i++) {
+      for (const m of job.slice(3)) if (m.type === 'progress') progress.push(m.progress);
+    }
     expect(job.done).toBe(true);
+    expect(progress.length).toBeGreaterThan(10);
+    for (let i = 1; i < progress.length; i++) expect(progress[i]).toBeGreaterThanOrEqual(progress[i - 1]);
   });
 
   it('a full job sends whole frames at doubling work, then stops when the picture stops changing', () => {

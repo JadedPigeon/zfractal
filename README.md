@@ -61,7 +61,8 @@ find as a link, a bookmark or a high-resolution PNG.
 **IFS rendering**
 - The chaos game runs in a Web Worker (tens of millions of points a second
   on one CPU core), so the page stays smooth. While you drag, it shows quick
-  half-resolution drafts; when you let go, it sharpens, replacing the whole
+  low-resolution drafts, sized so they're soft rather than speckled, which
+  sharpen if you hold still; when you let go, it sharpens, replacing the whole
   picture each time (never half drawn), and stops by itself once the picture
   stops changing, or after 12 seconds of work (deep zooms, where few points
   land in view, may stay a little grainy).
