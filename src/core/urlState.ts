@@ -3,16 +3,20 @@
 // Fields left at their defaults are mostly omitted to keep links short.
 
 import { CUSTOM, decodeStops, encodeStops, hexToRgb, presetStops, rgbToHex } from '../color/palette';
-import { isFormulaKey } from '../fractals/escape/formulas';
+import { formulaInfo, isFormulaKey } from '../fractals/formulas';
+import { decodeRoots, encodeRoots } from '../fractals/newton/newtonMath';
 import {
   type AppState,
   COLORINGS,
   COLOR_MAPS,
   type Coloring,
   type ColorMap,
+  NEWTON_COLORINGS,
+  type NewtonColoring,
   TRAP_SHAPES,
   type TrapShape,
   defaultState,
+  homeView,
 } from './state';
 
 const oneOf = <T extends string>(values: Record<string, T>, s: string | null): T | null =>
@@ -48,6 +52,16 @@ export function encodeState(s: AppState): string {
     if (s.trapShape === 'circle') q.set('tr', String(s.trapSize));
   }
   if (s.coloring === 'stripe') q.set('sd', String(s.stripeDensity));
+
+  if (formulaInfo(s.formula).family === 'newton') {
+    q.set('rt', encodeRoots(s.roots));
+    if (s.relaxRe !== 1 || s.relaxIm !== 0) {
+      q.set('ar', String(s.relaxRe));
+      q.set('ai', String(s.relaxIm));
+    }
+    if (s.newtonColoring !== d.newtonColoring) q.set('nc', s.newtonColoring);
+    if (s.shading !== d.shading) q.set('sh', String(s.shading));
+  }
   return q.toString();
 }
 
@@ -78,18 +92,22 @@ export function decodeState(hash: string, base: AppState): AppState {
   }
 
   const inside = q.get('in');
+  const formula = f && isFormulaKey(f) ? f : base.formula;
+  const julia = q.get('j') === '1';
+  // A link without a view (e.g. "#f=newton") starts at that fractal's home.
+  const fallbackView = q.has('x') || q.has('y') || q.has('r') ? base.view : homeView({ formula, julia });
 
   return {
     ...base,
-    formula: f && isFormulaKey(f) ? f : base.formula,
+    formula,
     power: num('p', base.power, (n) => n >= 1 && n <= 16),
-    julia: q.get('j') === '1',
+    julia,
     cRe: num('cr', base.cRe),
     cIm: num('ci', base.cIm),
     view: {
-      cx: num('x', base.view.cx),
-      cy: num('y', base.view.cy),
-      radius: num('r', base.view.radius, (n) => n > 0),
+      cx: num('x', fallbackView.cx),
+      cy: num('y', fallbackView.cy),
+      radius: num('r', fallbackView.radius, (n) => n > 0),
     },
     autoIter: it === null,
     maxIter: num('it', base.maxIter, (n) => n >= 1 && n <= 1e6),
@@ -106,5 +124,10 @@ export function decodeState(hash: string, base: AppState): AppState {
     trapY: num('ty', base.trapY),
     trapSize: num('tr', base.trapSize, (n) => n >= 0),
     stripeDensity: num('sd', base.stripeDensity, (n) => n > 0),
+    roots: decodeRoots(q.get('rt') ?? '') ?? base.roots,
+    relaxRe: num('ar', base.relaxRe),
+    relaxIm: num('ai', base.relaxIm),
+    newtonColoring: oneOf<NewtonColoring>(NEWTON_COLORINGS, q.get('nc')) ?? base.newtonColoring,
+    shading: num('sh', base.shading, (n) => n >= 0),
   };
 }

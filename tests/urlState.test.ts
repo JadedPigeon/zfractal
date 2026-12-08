@@ -40,6 +40,35 @@ describe('URL state', () => {
     expect(decodeState(encodeState(s), defaultState())).toEqual(s);
   });
 
+  it('round-trips Newton settings', () => {
+    const s: AppState = {
+      ...defaultState(),
+      formula: 'newton',
+      view: { cx: 0.1, cy: -0.2, radius: 0.75 },
+      roots: [
+        [1, 0],
+        [-0.25, 0.9],
+        [0.123456789, -1.5],
+        [0, 0],
+      ],
+      relaxRe: 0.85,
+      relaxIm: -0.3,
+      newtonColoring: 'iterations',
+      shading: 1.25,
+    };
+    expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+  });
+
+  it("starts at the fractal's home view when the link has no view", () => {
+    expect(decodeState('#f=newton', defaultState()).view).toEqual({ cx: 0, cy: 0, radius: 1.5 });
+    expect(decodeState('#f=burningShip', defaultState()).view).toEqual({ cx: -0.4, cy: 0.45, radius: 1.2 });
+  });
+
+  it('keeps Newton fields out of escape-time links', () => {
+    const hash = encodeState({ ...defaultState(), relaxRe: 0.5 });
+    expect(hash).not.toMatch(/(^|&)(rt|ar|ai|nc|sh)=/);
+  });
+
   it('loads a preset palette by name', () => {
     const s = decodeState('#pal=Fire', defaultState());
     expect(s.palette).toBe('Fire');

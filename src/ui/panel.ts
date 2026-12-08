@@ -4,10 +4,11 @@
 import GUI, { type Controller } from 'lil-gui';
 import type { Bookmark } from '../core/bookmarks';
 import type { PrecisionMode } from '../core/precision';
-import { type AppState, COLORINGS, COLOR_MAPS, TRAP_SHAPES } from '../core/state';
+import { type AppState, COLORINGS, COLOR_MAPS, NEWTON_COLORINGS, TRAP_SHAPES } from '../core/state';
 import { CUSTOM, PALETTES } from '../color/palette';
 import { PaletteEditor } from '../color/paletteEditor';
-import { FORMULAS } from '../fractals/escape/formulas';
+import { FORMULAS, formulaInfo } from '../fractals/formulas';
+import { MAX_ROOTS, MIN_ROOTS, ROOT_PRESETS } from '../fractals/newton/newtonMath';
 
 /** Panel-only settings that aren't part of the shareable state. */
 export interface UiOptions {
@@ -25,6 +26,8 @@ export interface UiOptions {
   exportSize: string;
   /** Anti-aliasing for PNG export (samples per pixel side). */
   exportAA: number;
+  /** Newton: draw draggable markers on the roots. */
+  showRoots: boolean;
 }
 
 export type ChangeKind = 'formula' | 'julia' | 'coloring' | 'palette' | 'stops' | 'params' | 'ui' | 'animate';
@@ -37,6 +40,8 @@ export interface PanelCallbacks {
   onOpenBookmark: (b: Bookmark) => void;
   onDeleteBookmark: (b: Bookmark) => void;
   onExport: () => void;
+  /** Newton: add a root (at the view's center). */
+  onAddRoot: () => void;
 }
 
 export class Panel {
@@ -50,6 +55,15 @@ export class Panel {
   private trapSizeCtrl: Controller;
   private stripeCtrls: Controller[];
   private colorMapCtrl: Controller;
+  private coloringCtrl: Controller;
+  private cycleCtrl: Controller;
+  private juliaFolder: GUI;
+  private newtonFolder: GUI;
+  private newtonColoringCtrl: Controller;
+  private shadingCtrl: Controller;
+  private showRootsCtrl: Controller;
+  private addRootCtrl: Controller;
+  private removeRootCtrl: Controller;
   private paletteEditor: PaletteEditor;
   private bookmarkList: HTMLDivElement;
   private onOpen: (b: Bookmark) => void;
@@ -75,8 +89,53 @@ export class Panel {
     gui.add(state, 'formula', formulaOptions).name('Fractal').onChange(() => cb.onChange('formula'));
     this.powerCtrl = gui.add(state, 'power', 2, 8, 0.01).name('Power n').onChange(params);
 
+    // ---- Newton and Nova
+    const newton = (this.newtonFolder = gui.addFolder('Polynomial'));
+    // An action, not a setting: picking one loads its roots, then the
+    // dropdown goes back to the placeholder.
+    const PICK = 'Pick one…';
+    const preset = { polynomial: PICK };
+    newton
+      .add(preset, 'polynomial', [PICK, ...Object.keys(ROOT_PRESETS)])
+      .name('Load preset')
+      .onChange((label: string) => {
+        const roots = ROOT_PRESETS[label];
+        if (!roots) return;
+        state.roots = roots.map(([x, y]) => [x, y]);
+        preset.polynomial = PICK;
+        this.sync();
+        params();
+      });
+    this.addRootCtrl = newton.add({ add: cb.onAddRoot }, 'add').name('Add root (then drag it)');
+    this.removeRootCtrl = newton
+      .add(
+        {
+          remove: () => {
+            if (state.roots.length > MIN_ROOTS) state.roots.pop();
+            this.sync();
+            params();
+          },
+        },
+        'remove',
+      )
+      .name('Remove last root');
+    this.showRootsCtrl = newton
+      .add(ui, 'showRoots')
+      .name('Show roots')
+      .onChange(() => cb.onChange('ui'));
+    newton.add(state, 'relaxRe', -1, 3, 0.001).name('Relaxation a (real)').onChange(params);
+    newton.add(state, 'relaxIm', -2, 2, 0.001).name('Relaxation a (imag)').onChange(params);
+    this.newtonColoringCtrl = newton
+      .add(state, 'newtonColoring', NEWTON_COLORINGS)
+      .name('Coloring')
+      .onChange(() => {
+        this.sync();
+        params();
+      });
+    this.shadingCtrl = newton.add(state, 'shading', 0, 2, 0.01).name('Shading').onChange(params);
+
     // ---- Julia
-    const julia = gui.addFolder('Julia');
+    const julia = (this.juliaFolder = gui.addFolder('Julia'));
     julia.add(state, 'julia').name('Julia set').onChange(() => cb.onChange('julia'));
     this.juliaParams = [
       julia.add(state, 'cRe', -2, 2, 0.0001).name('c (real)').onChange(params),
@@ -94,7 +153,7 @@ export class Panel {
 
     // ---- Color
     const color = gui.addFolder('Color');
-    color
+    this.coloringCtrl = color
       .add(state, 'coloring', COLORINGS)
       .name('Coloring')
       .onChange(() => {
@@ -118,7 +177,7 @@ export class Panel {
     paletteCtrl.domElement.after(this.paletteEditor.element);
 
     color.addColor(state, 'insideColor').name('Inside color').onChange(params);
-    color.add(state, 'colorCycle', 1, 500, 1).name('Cycle length').onChange(params);
+    this.cycleCtrl = color.add(state, 'colorCycle', 1, 500, 1).name('Cycle length').onChange(params);
     this.offsetCtrl = color.add(state, 'colorOffset', 0, 1, 0.001).name('Offset').onChange(params);
     this.colorMapCtrl = color.add(state, 'colorMap', COLOR_MAPS).name('Stretch').onChange(params);
 
@@ -185,14 +244,33 @@ export class Panel {
   /** Re-read every field from state and update which controls apply. */
   sync(): void {
     const s = this.state;
+    const f = formulaInfo(s.formula);
+    const escape = f.family === 'escape';
+    const newton = s.formula === 'newton';
     this.powerCtrl.show(s.formula === 'multibrot');
+    this.juliaFolder.show(f.juliaHome !== null);
     for (const c of this.juliaParams) c.enable(s.julia);
     this.iterCtrl.enable(!s.autoIter);
-    for (const c of this.distanceCtrls) c.show(s.coloring === 'distance');
-    for (const c of this.trapCtrls) c.show(s.coloring === 'trap');
-    this.trapSizeCtrl.show(s.coloring === 'trap' && s.trapShape === 'circle');
-    for (const c of this.stripeCtrls) c.show(s.coloring === 'stripe');
-    this.colorMapCtrl.show(s.coloring !== 'trap');
+
+    // Escape-time coloring controls.
+    this.coloringCtrl.show(escape);
+    for (const c of this.distanceCtrls) c.show(escape && s.coloring === 'distance');
+    for (const c of this.trapCtrls) c.show(escape && s.coloring === 'trap');
+    this.trapSizeCtrl.show(escape && s.coloring === 'trap' && s.trapShape === 'circle');
+    for (const c of this.stripeCtrls) c.show(escape && s.coloring === 'stripe');
+    this.colorMapCtrl.show(escape && s.coloring !== 'trap');
+
+    // Newton and Nova. Nova always colors by iteration count, and its
+    // picture is the c-plane, where root markers would be misleading.
+    const byRoot = newton && s.newtonColoring === 'roots';
+    this.newtonFolder.show(!escape);
+    this.newtonColoringCtrl.show(newton);
+    this.shadingCtrl.show(byRoot);
+    this.showRootsCtrl.show(newton);
+    this.addRootCtrl.enable(s.roots.length < MAX_ROOTS);
+    this.removeRootCtrl.enable(s.roots.length > MIN_ROOTS);
+    this.cycleCtrl.show(!byRoot);
+
     for (const c of this.gui.controllersRecursive()) c.updateDisplay();
     this.paletteEditor.refresh();
   }

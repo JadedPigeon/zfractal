@@ -12,9 +12,9 @@ import {
   type TrapShape,
 } from '../../core/state';
 import { split64 } from '../../render/df64';
-import { FULLSCREEN_VS, createProgram, drawFullscreen, uniformGetter } from '../../render/gl';
+import { FULLSCREEN_VS, type Rect, createProgram, drawFullscreen, uniformGetter } from '../../render/gl';
 import { buildShader } from '../../render/shaderIncludes';
-import { type FormulaKey, formulaInfo } from './formulas';
+import { type FormulaKey, formulaInfo } from '../formulas';
 import fragTemplate from './escape.frag.glsl?raw';
 import recolorSrc from './recolor.frag.glsl?raw';
 
@@ -43,14 +43,6 @@ export interface EscapeParams {
   double: boolean;
 }
 
-/** Where to draw, in device pixels (origin at the canvas's lower-left). */
-export interface Rect {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
 interface Compiled {
   prog: WebGLProgram;
   u: (name: string) => WebGLUniformLocation | null;
@@ -58,7 +50,7 @@ interface Compiled {
 
 /** Formulas with a df64 version in the shader (see iterateDF). */
 export function supportsDouble(formula: FormulaKey): boolean {
-  return formula !== 'multibrot';
+  return formulaInfo(formula).family === 'escape' && formula !== 'multibrot';
 }
 
 export class EscapeRenderer {

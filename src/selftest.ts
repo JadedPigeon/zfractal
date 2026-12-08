@@ -3,13 +3,15 @@
 // agree. Results show on the page and are published on window.__selftest
 // for the Playwright test in e2e/.
 
-import { createPaletteTexture } from './color/palette';
+import { createPaletteTexture, presetStops, samplePalette } from './color/palette';
 import { COLORINGS, type Coloring, defaultState } from './core/state';
 import { unitsPerPixel } from './core/view';
 import { DF_GUARDS, DF_TOL, ORBIT_TOL, probeDf64 } from './render/df64probe';
 import { CostModel, renderImage } from './render/progressive';
 import { type EscapeParams, EscapeRenderer, supportsDouble } from './fractals/escape/escapeRenderer';
-import { FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
+import { ESCAPE_FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/formulas';
+import { type Complex, newtonBasin, rootsOfUnity } from './fractals/newton/newtonMath';
+import { type NewtonParams, NewtonRenderer } from './fractals/newton/newtonRenderer';
 
 type Status = 'pass' | 'fail' | 'skip';
 
@@ -149,7 +151,7 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
     return { params, center: [view.cx, view.cy] as [number, number], upp: unitsPerPixel(view, W, H) };
   };
 
-  for (const f of FORMULAS) {
+  for (const f of ESCAPE_FORMULAS) {
     for (const julia of [false, true]) {
       for (const coloring of Object.values(COLORINGS)) {
         const label = `${f.key} ${julia ? 'julia' : 'plane'} ${coloring}`;
@@ -189,7 +191,7 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
 
   // ---- double precision (df64) rendering
   const noDouble = { skip: 'no working df64 guard level on this GPU' };
-  for (const f of FORMULAS.filter((x) => supportsDouble(x.key))) {
+  for (const f of ESCAPE_FORMULAS.filter((x) => supportsDouble(x.key))) {
     for (const julia of [false, true]) {
       for (const coloring of Object.values(COLORINGS)) {
         const label = `${f.key} ${julia ? 'julia' : 'plane'} ${coloring}`;
@@ -278,13 +280,11 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
       const whole = read();
       // A tiny time budget forces many thin bands.
       let bands = 0;
-      const image = await renderImage(gl, renderer, {
+      const image = await renderImage(gl, {
         width: W,
         height: H,
-        params,
-        center,
-        upp,
-        palette,
+        draw: (frame, viewport) => renderer.render(params, center, upp, frame, palette, viewport),
+        samplesPerPixel: params.aa * params.aa,
         cost: new CostModel(),
         targetMs: 0.01,
         onProgress: () => bands++,
@@ -303,6 +303,99 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
       }
       if (maxDiff > RECOLOR_TOLERANCE) fail(`banded image differs by up to ${maxDiff}`);
       return `${bands} bands, max difference ${maxDiff}`;
+    });
+  }
+
+  // ---- Newton and Nova
+  const newton = new NewtonRenderer(gl);
+  const newtonSetup = (formula: 'newton' | 'nova', julia: boolean, coloring: NewtonParams['coloring']) => {
+    const info = formulaInfo(formula);
+    const view = julia && info.juliaHome ? info.juliaHome : info.home;
+    const params: NewtonParams = {
+      formula,
+      julia,
+      c: [0.2, 0.1],
+      roots: rootsOfUnity(3),
+      relax: [1, 0],
+      maxIter: 200,
+      aa: 1,
+      coloring,
+      colorScale: 1 / 16,
+      colorOffset: 0,
+      shading: 0.5,
+      insideColor: '#000000',
+    };
+    return { params, center: [view.cx, view.cy] as Complex, upp: unitsPerPixel(view, W, H) };
+  };
+
+  const newtonCases = [
+    ['newton', false, 'roots'],
+    ['newton', false, 'iterations'],
+    ['nova', false, 'iterations'],
+    ['nova', true, 'iterations'],
+  ] as const;
+  for (const [formula, julia, coloring] of newtonCases) {
+    for (const aa of [1, 3]) {
+      await test(`render: ${formula} ${julia ? 'julia' : 'plane'} ${coloring}${aa > 1 ? ' AA 3x3' : ''}`, () => {
+        const { params, center, upp } = newtonSetup(formula, julia, coloring);
+        params.aa = aa;
+        newton.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+        checkGl();
+        const n = distinctColors(read());
+        if (n < MIN_DISTINCT_COLORS) fail(`image looks blank (${n} distinct colors)`);
+        return `${n} distinct colors`;
+      });
+    }
+  }
+
+  // Which root each pixel reaches, GPU vs the CPU reference (newtonMath.ts).
+  // A rainbow palette gives every root a clearly different color. Pixels on
+  // basin boundaries are chaotic, so a few may disagree between float32 and
+  // float64; nearly all should match.
+  const rainbowStops = presetStops('Rainbow')!;
+  const rainbow = createPaletteTexture(gl, rainbowStops);
+  const basinCases: [string, Complex[], Complex][] = [
+    ['z³ − 1', rootsOfUnity(3), [1, 0]],
+    [
+      '5 scattered roots, a = 0.8 + 0.3i',
+      [
+        [0.9, 0.1],
+        [-0.4, 0.8],
+        [-0.7, -0.6],
+        [0.3, -0.9],
+        [0.05, 0.02],
+      ],
+      [0.8, 0.3],
+    ],
+  ];
+  for (const [name, roots, relax] of basinCases) {
+    await test(`Newton basins match CPU reference: ${name}`, () => {
+      const { params, center, upp } = newtonSetup('newton', false, 'roots');
+      Object.assign(params, { roots, relax, shading: 0 });
+      newton.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, rainbow);
+      checkGl();
+      const px = read();
+      const colors = roots.map((_, k) => samplePalette(rainbowStops, k / roots.length));
+      let agree = 0;
+      for (let j = 0; j < H; j++) {
+        for (let i = 0; i < W; i++) {
+          // Pixel centers, as the shader samples them (rows bottom-up).
+          const z: Complex = [center[0] + (i + 0.5 - W / 2) * upp, center[1] + (j + 0.5 - H / 2) * upp];
+          const want = newtonBasin(z, roots, relax, params.maxIter).root;
+          const o = (j * W + i) * 4;
+          // Nearest root color; black means "never converged" (-1).
+          let got = -1;
+          let best = px[o] + px[o + 1] + px[o + 2];
+          colors.forEach((c, k) => {
+            const d = Math.abs(px[o] - c[0]) + Math.abs(px[o + 1] - c[1]) + Math.abs(px[o + 2] - c[2]);
+            if (d < best) [best, got] = [d, k];
+          });
+          if (got === want) agree++;
+        }
+      }
+      const frac = agree / (W * H);
+      if (frac < 0.97) fail(`only ${(100 * frac).toFixed(1)}% of pixels reach the same root as the CPU`);
+      return `${(100 * frac).toFixed(1)}% of pixels agree`;
     });
   }
 }

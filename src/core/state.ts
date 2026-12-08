@@ -2,7 +2,8 @@
 // panel can bind to fields directly and the URL can carry all of it.
 
 import { type Stop, PALETTES, cloneStops } from '../color/palette';
-import { type FormulaKey, JULIA_HOME, formulaInfo } from '../fractals/escape/formulas';
+import { type FormulaKey, formulaInfo } from '../fractals/formulas';
+import { type Complex, rootsOfUnity } from '../fractals/newton/newtonMath';
 import type { View } from './view';
 
 /** How escaping points get their color. Values are the shader's COLORING define. */
@@ -23,6 +24,10 @@ export const COLOR_MAP_IDS: Record<ColorMap, number> = { linear: 0, sqrt: 1, log
 export const TRAP_SHAPES = { Point: 'point', Cross: 'cross', Line: 'line', Circle: 'circle' } as const;
 export type TrapShape = (typeof TRAP_SHAPES)[keyof typeof TRAP_SHAPES];
 export const TRAP_SHAPE_IDS: Record<TrapShape, number> = { point: 0, cross: 1, line: 2, circle: 3 };
+
+/** Newton coloring: by the root reached, or by how many steps it took. */
+export const NEWTON_COLORINGS = { 'By root': 'roots', 'By iterations': 'iterations' } as const;
+export type NewtonColoring = (typeof NEWTON_COLORINGS)[keyof typeof NEWTON_COLORINGS];
 
 export interface AppState {
   formula: FormulaKey;
@@ -55,6 +60,16 @@ export interface AppState {
   trapSize: number;
   /** Stripes: how many stripes per turn around the origin. */
   stripeDensity: number;
+
+  // ---- Newton and Nova
+  /** Roots of the polynomial, 2 to 8. */
+  roots: Complex[];
+  /** Relaxation factor a (complex); 1 is plain Newton's method. */
+  relaxRe: number;
+  relaxIm: number;
+  newtonColoring: NewtonColoring;
+  /** By-root coloring: how much slow convergence darkens, 0..1. */
+  shading: number;
 }
 
 export function defaultState(): AppState {
@@ -80,9 +95,15 @@ export function defaultState(): AppState {
     trapY: 0,
     trapSize: 0.5,
     stripeDensity: 5,
+    roots: rootsOfUnity(3),
+    relaxRe: 1,
+    relaxIm: 0,
+    newtonColoring: 'roots',
+    shading: 0.5,
   };
 }
 
 export function homeView(s: Pick<AppState, 'formula' | 'julia'>): View {
-  return { ...(s.julia ? JULIA_HOME : formulaInfo(s.formula).home) };
+  const f = formulaInfo(s.formula);
+  return { ...(s.julia && f.juliaHome ? f.juliaHome : f.home) };
 }

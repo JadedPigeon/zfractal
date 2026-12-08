@@ -4,16 +4,20 @@ import { type AppState, defaultState, homeView } from './core/state';
 import { decodeState, encodeState } from './core/urlState';
 import { type View, pixelToComplex, unitsPerPixel, zoomLevel } from './core/view';
 import { addBookmark, loadBookmarks, makeThumbnail, removeBookmark } from './core/bookmarks';
-import { CUSTOM, createPaletteTexture, presetStops, updatePaletteTexture } from './color/palette';
+import { CUSTOM, createPaletteTexture, presetStops, samplePalette, updatePaletteTexture } from './color/palette';
 import {
   type EscapeParams,
   EscapeRenderer,
-  type Rect,
   autoIterations,
+  supportsDouble,
 } from './fractals/escape/escapeRenderer';
-import { JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
+import { formulaInfo, shortName } from './fractals/formulas';
+import { type Complex, MAX_ROOTS, MIN_ROOTS } from './fractals/newton/newtonMath';
+import { type NewtonParams, NewtonRenderer } from './fractals/newton/newtonRenderer';
+import { RootOverlay } from './fractals/newton/rootOverlay';
 import { atPrecisionLimit, wantsDouble } from './core/precision';
 import { pickDfGuardCached } from './render/df64probe';
+import type { Rect } from './render/gl';
 import { CostModel, DraftScaler, OffscreenTarget, downloadPng, renderImage, timeGpu } from './render/progressive';
 import { Panel, type UiOptions } from './ui/panel';
 
@@ -34,11 +38,12 @@ if (!maybeGl) {
 }
 const gl: WebGL2RenderingContext = maybeGl;
 
-const renderer = new EscapeRenderer(gl);
+const escapeRenderer = new EscapeRenderer(gl);
+const newtonRenderer = new NewtonRenderer(gl);
 // Find a df64 guard level that survives this GPU's shader compiler (cached
 // after the first visit). Without one, zoom stays in single precision.
 try {
-  renderer.dfGuard = pickDfGuardCached(gl);
+  escapeRenderer.dfGuard = pickDfGuardCached(gl);
 } catch (err) {
   console.warn('df64 probe failed; deep zoom disabled:', err);
 }
@@ -53,6 +58,7 @@ const ui: UiOptions = {
   precision: 'auto',
   exportSize: 'screen',
   exportAA: 3,
+  showRoots: true,
 };
 
 /** Precision used by the last main render, for the HUD. */
@@ -82,6 +88,66 @@ function escapeParams(overrides: Partial<EscapeParams> = {}): EscapeParams {
     stripeDensity: state.stripeDensity,
     double: false,
     ...overrides,
+  };
+}
+
+function newtonParams(overrides: Partial<NewtonParams> = {}): NewtonParams {
+  return {
+    formula: state.formula,
+    julia: state.julia,
+    c: [state.cRe, state.cIm],
+    roots: state.roots,
+    relax: [state.relaxRe, state.relaxIm],
+    maxIter: state.maxIter,
+    aa: 1,
+    coloring: state.newtonColoring,
+    colorScale: 1 / state.colorCycle,
+    colorOffset: state.colorOffset,
+    shading: state.shading,
+    insideColor: state.insideColor,
+    ...overrides,
+  };
+}
+
+/** A picture ready to draw, whichever renderer it needs. */
+interface Scene {
+  /** Draw at `upp` complex units per pixel into `frame`, only within `viewport`. */
+  draw: (upp: number, frame: Rect, viewport?: Rect) => void;
+  /** Samples per pixel (anti-aliasing), for cost estimates. */
+  spp: number;
+  /** Whether it iterates in df64. */
+  double: boolean;
+}
+
+interface SceneOptions {
+  aa: number;
+  /** Used to decide on double precision. */
+  upp: number;
+  center?: Complex;
+  julia?: boolean;
+  c?: Complex;
+  maxIter?: number;
+}
+
+/** The current fractal (or a variant of it, e.g. the Julia preview) as a Scene. */
+function makeScene(o: SceneOptions): Scene {
+  const center = o.center ?? [state.view.cx, state.view.cy];
+  const overrides = {
+    aa: o.aa,
+    ...(o.julia !== undefined && { julia: o.julia }),
+    ...(o.c && { c: o.c }),
+    ...(o.maxIter && { maxIter: o.maxIter }),
+  };
+  const spp = o.aa * o.aa;
+  if (formulaInfo(state.formula).family === 'newton') {
+    const p = newtonParams(overrides);
+    return { draw: (upp, frame, vp) => newtonRenderer.render(p, center, upp, frame, palette, vp), spp, double: false };
+  }
+  const p = escapeParams({ ...overrides, double: wantsDouble(ui.precision, center[0], center[1], o.upp) });
+  return {
+    draw: (upp, frame, vp) => escapeRenderer.render(p, center, upp, frame, palette, vp),
+    spp,
+    double: escapeRenderer.usesDouble(p),
   };
 }
 
@@ -121,8 +187,7 @@ let shownScale = 1;
 
 /** A full-quality redraw in progress, band by band from the top. */
 interface Refinement {
-  params: EscapeParams;
-  center: [number, number];
+  scene: Scene;
   upp: number;
   w: number;
   h: number;
@@ -135,7 +200,8 @@ let refinement: Refinement | null = null;
  * While colors animate (and the GPU allows it), the fractal is computed once
  * into a buffer of raw values and each frame only recolors that buffer.
  */
-const recoloring = () => ui.animateColors && renderer.canRecolor;
+const recoloring = () =>
+  ui.animateColors && escapeRenderer.canRecolor && formulaInfo(state.formula).family === 'escape';
 
 /** Redraw now as a draft, then sharpen once things settle. */
 function requestRender() {
@@ -182,7 +248,9 @@ function schedule() {
         scheduleUrlUpdate();
       } else if (recolorQueued) {
         recolorQueued = false;
-        if (recoloring()) renderer.recolor(state.insideColor, state.colorOffset, palette, canvas.width, canvas.height);
+        if (recoloring()) {
+          escapeRenderer.recolor(state.insideColor, state.colorOffset, palette, canvas.width, canvas.height);
+        }
         else renderDraft();
         previewDue = true;
       } else if (refinement) {
@@ -210,7 +278,7 @@ function currentZoom() {
   return zoomLevel(state.view);
 }
 
-/** Size the canvas, update auto iterations, and work out the main view's shader inputs. */
+/** Size the canvas, update auto iterations, and set up the main view's scene. */
 function frameSetup(aa: number) {
   const { cssW, cssH, devW, devH } = sizes();
   if (canvas.width !== devW || canvas.height !== devH) {
@@ -221,21 +289,21 @@ function frameSetup(aa: number) {
     state.maxIter = autoIterations(currentZoom());
     panel.syncIterations();
   }
-  const center: [number, number] = [state.view.cx, state.view.cy];
   const upp = unitsPerPixel(state.view, cssW, cssH) * (cssW / devW);
-  const params = escapeParams({ aa, double: wantsDouble(ui.precision, center[0], center[1], upp) });
-  const double = renderer.usesDouble(params);
-  lastPrecision = { double, atLimit: atPrecisionLimit(double, center[0], center[1], upp) };
-  return { params, center, upp, w: devW, h: devH };
+  const scene = makeScene({ aa, upp });
+  lastPrecision = { double: scene.double, atLimit: atPrecisionLimit(scene.double, state.view.cx, state.view.cy, upp) };
+  return { scene, upp, w: devW, h: devH };
 }
 
 function renderDraft() {
-  const { params, center, upp, w, h } = frameSetup(1);
+  const { scene, upp, w, h } = frameSetup(1);
   let drawn = false;
   if (recoloring()) {
     try {
-      renderer.renderValues(params, center, upp, w, h);
-      renderer.recolor(state.insideColor, state.colorOffset, palette, w, h);
+      const center: Complex = [state.view.cx, state.view.cy];
+      const params = escapeParams({ double: scene.double });
+      escapeRenderer.renderValues(params, center, upp, w, h);
+      escapeRenderer.recolor(state.insideColor, state.colorOffset, palette, w, h);
       shownScale = 1;
       drawn = true;
     } catch (err) {
@@ -248,11 +316,11 @@ function renderDraft() {
     const dh = Math.max(1, Math.round(h / draftScaler.scale));
     const ms = timeGpu(gl, () => {
       if (dw === w && dh === h) {
-        renderer.render(params, center, upp, { x: 0, y: 0, w, h }, palette);
+        scene.draw(upp, { x: 0, y: 0, w, h });
       } else {
         // The same picture in fewer, bigger pixels, stretched to fit.
         draftTarget.bind(dw, dh);
-        renderer.render(params, center, upp * (w / dw), { x: 0, y: 0, w: dw, h: dh }, palette);
+        scene.draw(upp * (w / dw), { x: 0, y: 0, w: dw, h: dh });
         draftTarget.present(w, h);
       }
     });
@@ -263,17 +331,18 @@ function renderDraft() {
   // The view (or the whole plane) may have changed under a still cursor.
   if (hoverPx) hoverC = pixelToComplex(state.view, hoverPx[0], hoverPx[1], canvas.clientWidth, canvas.clientHeight);
   updateHud();
+  updateRootOverlay();
 }
 
 /** Draw the next band of the full-quality picture, sized to REFINE_BAND_MS. */
 function refineStep() {
   const r = refinement!;
-  const samplesPerRow = r.w * r.params.aa * r.params.aa;
+  const samplesPerRow = r.w * r.scene.spp;
   const rows = Math.min(r.top, cost.rowsFor(REFINE_BAND_MS, samplesPerRow));
   const y = r.top - rows;
   const ms = timeGpu(gl, () => {
     refineTarget.bind(r.w, r.h);
-    renderer.render(r.params, r.center, r.upp, { x: 0, y: 0, w: r.w, h: r.h }, palette, { x: 0, y, w: r.w, h: rows });
+    r.scene.draw(r.upp, { x: 0, y: 0, w: r.w, h: r.h }, { x: 0, y, w: r.w, h: rows });
   });
   gl.bindFramebuffer(gl.FRAMEBUFFER, null);
   cost.update(ms, rows * samplesPerRow);
@@ -297,7 +366,8 @@ function previewC(): [number, number] | null {
 
 function renderPreview() {
   const c = previewC();
-  const show = ui.juliaPreview && !state.julia && c !== null;
+  const home = formulaInfo(state.formula).juliaHome;
+  const show = ui.juliaPreview && !state.julia && c !== null && home !== null;
   previewFrame.hidden = !show;
   if (!show) return;
 
@@ -312,13 +382,8 @@ function renderPreview() {
     `Julia  c = ${fmt(c[0], 6)} ${sign(c[1])}${fmt(Math.abs(c[1]), 6)}i\n` +
     (pinnedC ? 'pinned · Space unpins · click to open' : 'Space pins · J or click to open');
 
-  renderer.render(
-    escapeParams({ julia: true, c, maxIter: 300 }),
-    [JULIA_HOME.cx, JULIA_HOME.cy],
-    (2 * JULIA_HOME.radius) / size,
-    rect,
-    palette,
-  );
+  const upp = (2 * home.radius) / size;
+  makeScene({ aa: 1, upp, center: [home.cx, home.cy], julia: true, c, maxIter: 300 }).draw(upp, rect);
 }
 
 // ---------------------------------------------------------------- HUD
@@ -330,8 +395,8 @@ const sign = (n: number) => (n < 0 ? '−' : '+');
 function precisionNote(): string {
   if (!lastPrecision.atLimit) return '';
   if (lastPrecision.double) return '  · at its limit, deeper gets blocky';
-  if (formulaInfo(state.formula).key === 'multibrot') return '  · limit: Multibrot has no double mode';
-  if (renderer.dfGuard === null) return '  · limit: double math unavailable on this GPU';
+  if (!supportsDouble(state.formula)) return `  · limit: ${shortName(state.formula)} has no double mode`;
+  if (escapeRenderer.dfGuard === null) return '  · limit: double math unavailable on this GPU';
   if (ui.precision === 'single') return '  · limit: precision forced to single';
   return '';
 }
@@ -340,7 +405,7 @@ function updateHud() {
   hud.classList.remove('error');
   const v = state.view;
   const title = state.julia
-    ? `Julia (${formulaInfo(state.formula).label.split('  ')[0]})  c = ${state.cRe} ${sign(state.cIm)} ${Math.abs(state.cIm)}i`
+    ? `Julia (${shortName(state.formula)})  c = ${state.cRe} ${sign(state.cIm)} ${Math.abs(state.cIm)}i`
     : formulaInfo(state.formula).label;
   const lines = [
     title,
@@ -399,7 +464,10 @@ window.addEventListener('hashchange', () => applyHash(location.hash));
 
 // ---------------------------------------------------------------- Julia
 
+const hasJulia = () => formulaInfo(state.formula).juliaHome !== null;
+
 function openJulia(c: [number, number]) {
+  if (!hasJulia()) return;
   parentView = { ...state.view };
   state.julia = true;
   [state.cRe, state.cIm] = c;
@@ -469,7 +537,7 @@ const panel = new Panel(state, ui, {
     }
   },
   onSaveBookmark: async () => {
-    const suggested = `${state.julia ? 'Julia' : formulaInfo(state.formula).label.split('  ')[0]} ${currentZoom().toExponential(1)}x`;
+    const suggested = `${state.julia ? 'Julia' : shortName(state.formula)} ${currentZoom().toExponential(1)}x`;
     const name = prompt('Bookmark name', suggested);
     if (name === null) return;
     const hash = encodeState(state);
@@ -484,6 +552,15 @@ const panel = new Panel(state, ui, {
     }
   },
   onExport: exportPng,
+  onAddRoot: () => {
+    if (state.roots.length >= MAX_ROOTS) return;
+    // New roots appear at the view's center, nudged if one is already there.
+    const v = state.view;
+    const taken = state.roots.some(([x, y]) => Math.hypot(x - v.cx, y - v.cy) < 0.05 * v.radius);
+    state.roots.push([v.cx + (taken ? 0.3 * v.radius : 0), v.cy]);
+    panel.sync();
+    requestRender();
+  },
   onOpenBookmark: (b) => {
     history.replaceState(null, '', `#${b.hash}`);
     applyHash(b.hash);
@@ -507,10 +584,17 @@ function renderStill(
   onProgress?: (done: number) => void,
   isCancelled?: () => boolean,
 ): Promise<ImageData | null> {
-  const center: [number, number] = [state.view.cx, state.view.cy];
   const upp = unitsPerPixel(state.view, w, h);
-  const params = escapeParams({ aa, double: wantsDouble(ui.precision, center[0], center[1], upp) });
-  return renderImage(gl, renderer, { width: w, height: h, params, center, upp, palette, cost, onProgress, isCancelled });
+  const scene = makeScene({ aa, upp });
+  return renderImage(gl, {
+    width: w,
+    height: h,
+    draw: (frame, viewport) => scene.draw(upp, frame, viewport),
+    samplesPerPixel: scene.spp,
+    cost,
+    onProgress,
+    isCancelled,
+  });
 }
 
 function exportSize(): [number, number] {
@@ -593,6 +677,52 @@ function startColorAnimation() {
   requestAnimationFrame(tick);
 }
 
+// ---------------------------------------------------------------- Newton roots
+
+const rootOverlay = new RootOverlay({
+  getRoots: () => state.roots,
+  colorOf: (k) => {
+    const [r, g, b] = samplePalette(state.stops, k / state.roots.length + state.colorOffset);
+    return `rgb(${r}, ${g}, ${b})`;
+  },
+  toClient: ([x, y]) => {
+    const rect = canvas.getBoundingClientRect();
+    const upp = unitsPerPixel(state.view, rect.width, rect.height);
+    return [
+      rect.left + rect.width / 2 + (x - state.view.cx) / upp,
+      rect.top + rect.height / 2 - (y - state.view.cy) / upp,
+    ];
+  },
+  toComplex: (clientX, clientY) => {
+    const rect = canvas.getBoundingClientRect();
+    return pixelToComplex(state.view, clientX - rect.left, clientY - rect.top, rect.width, rect.height);
+  },
+  onMove: (k, z) => {
+    state.roots[k] = z;
+    updateRootOverlay();
+    requestRender();
+  },
+  onRemove: (k) => {
+    if (state.roots.length <= MIN_ROOTS) {
+      toast(`Newton needs at least ${MIN_ROOTS} roots`);
+      return;
+    }
+    state.roots.splice(k, 1);
+    panel.sync();
+    requestRender();
+  },
+  onWheel: (e) => {
+    e.preventDefault();
+    canvas.dispatchEvent(new WheelEvent('wheel', e));
+  },
+});
+canvas.after(rootOverlay.element);
+
+function updateRootOverlay() {
+  // Only plain Newton: Nova's picture is the c-plane, where roots don't sit.
+  rootOverlay.update(state.formula === 'newton' && ui.showRoots);
+}
+
 // ---------------------------------------------------------------- input
 
 attachControls(canvas, {
@@ -615,7 +745,7 @@ attachControls(canvas, {
 
 window.addEventListener('keydown', (e) => {
   if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === ' ' && !state.julia) {
+  if (e.key === ' ' && !state.julia && hasJulia()) {
     e.preventDefault();
     pinnedC = pinnedC ? null : hoverC;
     requestPreview();

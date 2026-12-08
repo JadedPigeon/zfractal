@@ -78,6 +78,39 @@ body {
   background: rgba(0, 0, 0, 0.75);
 }
 
+/* Newton root markers: positioned by transform from the top-left corner. */
+.root-overlay {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.root-marker {
+  position: absolute;
+  left: -11px;
+  top: -11px;
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box;
+  border: 2px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.7), 0 1px 4px rgba(0, 0, 0, 0.6);
+  color: #fff;
+  font: bold 11px/18px system-ui, sans-serif;
+  text-align: center;
+  text-shadow: 0 0 2px #000, 0 0 2px #000;
+  cursor: grab;
+  pointer-events: auto;
+  touch-action: none;
+  user-select: none;
+}
+
+.root-marker.dragging {
+  cursor: grabbing;
+  border-color: #ffc040;
+}
+
 /* Export progress, centered over the view. */
 #progress {
   position: fixed;

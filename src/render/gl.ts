@@ -3,6 +3,14 @@
 
 export class ShaderError extends Error {}
 
+/** A rectangle in device pixels (origin at the framebuffer's lower-left). */
+export interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
 /** Vertex shader for a single triangle that covers the whole viewport. */
 export const FULLSCREEN_VS = `#version 300 es
 void main() {

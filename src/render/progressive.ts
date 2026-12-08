@@ -10,7 +10,7 @@
 // Timings come from forcing the GPU to finish (a 1-pixel read), because
 // Firefox doesn't expose GPU timer queries.
 
-import type { EscapeParams, EscapeRenderer } from '../fractals/escape/escapeRenderer';
+import type { Rect } from './gl';
 
 /** Run `draw`, wait for the GPU to finish it, and return the time taken in ms. */
 export function timeGpu(gl: WebGL2RenderingContext, draw: () => void): number {
@@ -105,14 +105,19 @@ export class OffscreenTarget {
   }
 }
 
+/**
+ * Draws a picture whose frame is `frame` (in the bound framebuffer's pixels;
+ * it may extend past its edges), only within `viewport`. Both renderers'
+ * render() methods fit this once their parameters are filled in.
+ */
+export type DrawFn = (frame: Rect, viewport: Rect) => void;
+
 export interface RenderImageOptions {
   width: number;
   height: number;
-  params: EscapeParams;
-  center: [number, number];
-  /** Complex units per pixel of the output image. */
-  upp: number;
-  palette: WebGLTexture;
+  draw: DrawFn;
+  /** Samples per pixel the draw takes (anti-aliasing), for cost estimates. */
+  samplesPerPixel: number;
   /** Shared cost estimate (seeded from screen renders of the same view). */
   cost: CostModel;
   /** GPU time to aim for per band. */
@@ -128,13 +133,8 @@ const MAX_BAND_ROWS = 512;
  * yielding to the browser between bands. Returns top-to-bottom RGBA rows, or
  * null if cancelled.
  */
-export async function renderImage(
-  gl: WebGL2RenderingContext,
-  renderer: EscapeRenderer,
-  o: RenderImageOptions,
-): Promise<ImageData | null> {
-  const { width: W, height: H } = o;
-  const aa = Math.max(1, Math.round(o.params.aa));
+export async function renderImage(gl: WebGL2RenderingContext, o: RenderImageOptions): Promise<ImageData | null> {
+  const { width: W, height: H, samplesPerPixel: spp } = o;
   const targetMs = o.targetMs ?? 60;
   const bandRows = Math.min(MAX_BAND_ROWS, H);
 
@@ -155,15 +155,9 @@ export async function renderImage(
       if (o.isCancelled?.()) return null;
       rows = Math.min(rows, H - y, bandRows);
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      const ms = timeGpu(gl, () =>
-        renderer.render(o.params, o.center, o.upp, { x: 0, y: -y, w: W, h: H }, o.palette, {
-          x: 0,
-          y: 0,
-          w: W,
-          h: rows,
-        }),
-      );
-      o.cost.update(ms, W * rows * aa * aa);
+      // Shift the frame down so the band's rows land at the buffer's bottom.
+      const ms = timeGpu(gl, () => o.draw({ x: 0, y: -y, w: W, h: H }, { x: 0, y: 0, w: W, h: rows }));
+      o.cost.update(ms, W * rows * spp);
       gl.readPixels(0, 0, W, rows, gl.RGBA, gl.UNSIGNED_BYTE, band);
       // GL rows go bottom-up; ImageData rows go top-down.
       for (let r = 0; r < rows; r++) {
@@ -172,7 +166,7 @@ export async function renderImage(
       }
       y += rows;
       o.onProgress?.(y / H);
-      rows = o.cost.rowsFor(targetMs, W * aa * aa);
+      rows = o.cost.rowsFor(targetMs, W * spp);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       // Let the page repaint (progress bar) and handle input between bands.
       await new Promise((r) => setTimeout(r, 0));
