@@ -3,6 +3,7 @@
 
 import GUI, { type Controller } from 'lil-gui';
 import type { Bookmark } from '../core/bookmarks';
+import type { PrecisionMode } from '../core/precision';
 import { type AppState, COLORINGS, COLOR_MAPS, TRAP_SHAPES } from '../core/state';
 import { CUSTOM, PALETTES } from '../color/palette';
 import { PaletteEditor } from '../color/paletteEditor';
@@ -18,6 +19,8 @@ export interface UiOptions {
   animateSpeed: number;
   /** Frame-rate cap for color animation. */
   animateFps: number;
+  /** Number precision for iterating: auto switches to double when zoomed in. */
+  precision: PrecisionMode;
 }
 
 export type ChangeKind = 'formula' | 'julia' | 'coloring' | 'palette' | 'stops' | 'params' | 'ui' | 'animate';
@@ -137,6 +140,10 @@ export class Panel {
     view
       .add(ui, 'antialias', { Off: 1, '2×2 (4 samples)': 2, '3×3 (9 samples)': 3, '4×4 (16 samples)': 4 })
       .name('Anti-aliasing')
+      .onChange(() => cb.onChange('ui'));
+    view
+      .add(ui, 'precision', { Auto: 'auto', 'Single (fast)': 'single', 'Double (deep zoom)': 'double' })
+      .name('Precision')
       .onChange(() => cb.onChange('ui'));
     view.add({ reset: cb.onResetView }, 'reset').name('Reset view (R)');
     view.add({ copy: cb.onCopyLink }, 'copy').name('Copy link');

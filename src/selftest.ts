@@ -7,7 +7,7 @@ import { createPaletteTexture } from './color/palette';
 import { COLORINGS, type Coloring, defaultState } from './core/state';
 import { unitsPerPixel } from './core/view';
 import { DF_GUARDS, DF_TOL, ORBIT_TOL, probeDf64 } from './render/df64probe';
-import { type EscapeParams, EscapeRenderer } from './fractals/escape/escapeRenderer';
+import { type EscapeParams, EscapeRenderer, supportsDouble } from './fractals/escape/escapeRenderer';
 import { FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
 
 type Status = 'pass' | 'fail' | 'skip';
@@ -92,7 +92,7 @@ function fail(msg: string): never {
   throw new Error(msg);
 }
 
-async function run(gl: WebGL2RenderingContext) {
+async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
   const dbg = gl.getExtension('WEBGL_debug_renderer_info');
   const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
   report.env =
@@ -103,6 +103,7 @@ async function run(gl: WebGL2RenderingContext) {
   envEl.textContent = report.env;
 
   const renderer = new EscapeRenderer(gl);
+  renderer.dfGuard = dfGuard;
   const base = defaultState();
   const palette = createPaletteTexture(gl, base.stops);
 
@@ -140,6 +141,7 @@ async function run(gl: WebGL2RenderingContext) {
       trap: [0, 0],
       trapSize: 0.5,
       stripeDensity: 5,
+      double: false,
     };
     return { params, center: [view.cx, view.cy] as [number, number], upp: unitsPerPixel(view, W, H) };
   };
@@ -182,6 +184,57 @@ async function run(gl: WebGL2RenderingContext) {
     }
   }
 
+  // ---- double precision (df64) rendering
+  const noDouble = { skip: 'no working df64 guard level on this GPU' };
+  for (const f of FORMULAS.filter((x) => supportsDouble(x.key))) {
+    for (const julia of [false, true]) {
+      for (const coloring of Object.values(COLORINGS)) {
+        const label = `${f.key} ${julia ? 'julia' : 'plane'} ${coloring}`;
+        await test(`double matches single when zoomed out: ${label}`, () => {
+          if (dfGuard === null) return noDouble;
+          const { params, center, upp } = setup(f.key, julia, coloring);
+          renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+          const single = read();
+          renderer.render({ ...params, double: true }, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+          checkGl();
+          const dbl = read();
+          // Chaotic edge pixels may legitimately differ; the bulk must match.
+          // Exception: the Burning Ship has large regions of bounded but
+          // chaotic orbits, and orbit traps color those by their path, which
+          // any rounding change reshuffles. Plain JS shows the same: 7.6%
+          // (plane) and 11.8% (Julia) of pixels change between 64-bit and
+          // float32 math, almost all of them never escaping.
+          const allowed = f.key === 'burningShip' && coloring === 'trap' ? 0.18 : 0.03;
+          let differing = 0;
+          for (let i = 0; i < dbl.length; i += 4) {
+            const d = Math.max(...[0, 1, 2].map((k) => Math.abs(dbl[i + k] - single[i + k])));
+            if (d > 8) differing++;
+          }
+          const share = differing / (W * H);
+          const msg = `${(share * 100).toFixed(1)}% of pixels differ noticeably (allowed ${allowed * 100}%)`;
+          if (share > allowed) fail(msg);
+          return msg;
+        });
+      }
+    }
+  }
+
+  await test('double shows detail at 1e10x zoom where single is blocky', () => {
+    if (dfGuard === null) return noDouble;
+    const center: [number, number] = [-0.7436438870371587, 0.131825904205312];
+    const upp = 3e-12;
+    const { params } = setup('mandelbrot', false, 'smooth');
+    const deep = { ...params, maxIter: 3000 };
+    renderer.render(deep, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+    const nSingle = distinctColors(read());
+    renderer.render({ ...deep, double: true }, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+    checkGl();
+    const nDouble = distinctColors(read());
+    const msg = `${nDouble} distinct colors in double vs ${nSingle} in single`;
+    if (nDouble < 3 * nSingle || nDouble < 200) fail(msg);
+    return msg;
+  });
+
   await test('anti-aliasing 3x3 renders', () => {
     const { params, center, upp } = setup('mandelbrot', false, 'smooth', 3);
     renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
@@ -218,10 +271,10 @@ async function run(gl: WebGL2RenderingContext) {
  * Try every df64 guard level (see df64.glsl). A level that doesn't work here
  * is reported as SKIP, not FAIL: the app only needs one that does.
  */
-async function runPrecision(gl: WebGL2RenderingContext) {
+async function runPrecision(gl: WebGL2RenderingContext): Promise<number | null> {
   if (!gl.getExtension('EXT_color_buffer_float')) {
     await test('df64 precision', () => ({ skip: 'no float render targets to read results from' }));
-    return;
+    return null;
   }
   const working: number[] = [];
   for (const guard of DF_GUARDS) {
@@ -236,10 +289,13 @@ async function runPrecision(gl: WebGL2RenderingContext) {
       return detail;
     });
   }
-  await test('df64 precision: at least one guard level works (deep zoom available)', () => {
-    if (working.length === 0) fail('no guard level gives double-float precision here; zoom stops at ~1e5x');
-    return `the app will use guard level ${working[0]}`;
+  // Same preference as the app's pickDfGuard: level 1, else level 2.
+  const chosen = [1, 2].find((g) => working.includes(g)) ?? null;
+  await test('df64 precision: a usable guard level works (deep zoom available)', () => {
+    if (chosen === null) fail('no usable guard level gives double-float precision here; zoom stops at ~1e5x');
+    return `the app will use guard level ${chosen}`;
   });
+  return chosen;
 }
 
 if (!maybeGl) {
@@ -248,7 +304,7 @@ if (!maybeGl) {
 } else {
   const gl = maybeGl;
   runPrecision(gl)
-    .then(() => run(gl))
+    .then((guard) => run(gl, guard))
     .catch((err) => record('self-test crashed', 'fail', String(err), 0))
     .finally(finish);
 }

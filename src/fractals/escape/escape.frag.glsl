@@ -5,11 +5,23 @@
 //   JULIA     0 = parameter plane (c = pixel), 1 = Julia set (z0 = pixel, c = u_c)
 //   COLORING  0 smooth iterations, 1 distance estimate, 2 orbit trap, 3 stripe average
 //   VALUES    1 = write raw Shade values (for recoloring) instead of colors
+//   DF        1 = iterate in df64 (double-float) for deep zoom; not for Multibrot
+//   DF_GUARD  df64 compiler-guard level (see df64.glsl)
 precision highp float;
+
+//#include df64
+
+#if DF && FORMULA != 3
+#define USE_DF 1
+#else
+#define USE_DF 0
+#endif
 
 uniform vec2 u_origin;       // lower-left corner of the target rectangle, device pixels
 uniform vec2 u_resolution;   // size of the target rectangle, device pixels
 uniform vec2 u_center;       // complex coordinates of the rectangle's center
+uniform vec4 u_centerDF;     // the same in df64: (x.hi, x.lo, y.hi, y.lo)
+uniform vec4 u_cDF;          // Julia constant in df64
 uniform float u_upp;         // complex units per device pixel
 uniform int u_maxIter;
 uniform vec2 u_c;            // Julia constant
@@ -55,6 +67,25 @@ vec2 iterate(vec2 z, vec2 c) {
   return cpowr(z, u_power) + c;
 #endif
 }
+
+#if USE_DF
+/** iterate() in df64, for complex numbers packed as vec4(re.hi, re.lo, im.hi, im.lo). */
+vec4 iterateDF(vec4 z, vec4 c) {
+#if FORMULA == 0
+  return dfc_add(dfc_sqr(z), c);
+#else
+  vec2 x = z.xy;
+  vec2 y = z.zw;
+#if FORMULA == 1
+  x = df_abs(x);
+  y = df_abs(y);
+#endif
+  vec2 xy = df_mul(x, y);
+  // Burning Ship (mirrored, see iterate()) and Tricorn both give -2xy here.
+  return dfc_add(vec4(df_sub(df_mul(x, x), df_mul(y, y)), -df_add(xy, xy)), c);
+#endif
+}
+#endif
 
 /**
  * Jacobian of iterate() with respect to z, as a 2x2 matrix (columns are the
@@ -122,8 +153,23 @@ vec3 colorize(Shade s) {
   return mix(u_inside, paletteAt(s.t + u_colorOffset) * s.bright, s.amount);
 }
 
-/** Shade of a single point of the plane. */
-Shade shade(vec2 p) {
+/** Shade of the point `off` (complex units) away from the view center. */
+Shade shade(vec2 off) {
+#if USE_DF
+  // Center + offset in df64; z and c stay df64 through the iteration, and
+  // their float approximations (z, c below) drive coloring and derivatives.
+  vec4 pd = dfc_add(u_centerDF, vec4(off.x, 0.0, off.y, 0.0));
+#if JULIA
+  vec4 zd = pd;
+  vec4 cd = u_cDF;
+#else
+  vec4 zd = vec4(0.0);
+  vec4 cd = pd;
+#endif
+  vec2 z = dfc_approx(zd);
+  vec2 c = dfc_approx(cd);
+#else
+  vec2 p = u_center + off;
 #if JULIA
   vec2 z = p;
   vec2 c = u_c;
@@ -131,10 +177,12 @@ Shade shade(vec2 p) {
   vec2 z = vec2(0.0);
   vec2 c = p;
 #endif
+#endif
 
-#if FORMULA == 0 && !JULIA && COLORING != 2
+#if FORMULA == 0 && !JULIA && COLORING != 2 && !USE_DF
   // Skip the main cardioid and the period-2 bulb: they never escape.
-  // (Not for orbit traps, which color the inside too.)
+  // (Not for orbit traps, which color the inside too, nor in df64, where a
+  // float test could misjudge points right at the cardioid's edge.)
   float xq = c.x - 0.25;
   float q = xq * xq + c.y * c.y;
   if (q * (q + xq) <= 0.25 * c.y * c.y || (c.x + 1.0) * (c.x + 1.0) + c.y * c.y <= 0.0625) {
@@ -166,7 +214,12 @@ Shade shade(vec2 p) {
     J = jacobian(z) * J + mat2(1.0);
 #endif
 #endif
+#if USE_DF
+    zd = iterateDF(zd, cd);
+    z = dfc_approx(zd);
+#else
     z = iterate(z, c);
+#endif
     r2 = dot(z, z);
 #if COLORING == 2
     trapMin = min(trapMin, trapDistance(z));
@@ -216,7 +269,7 @@ void main() {
   vec2 pixel = gl_FragCoord.xy - u_origin - 0.5 * u_resolution;
 #if VALUES
   // One sample per pixel, stored raw (needs a float render target).
-  Shade s = shade(u_center + pixel * u_upp);
+  Shade s = shade(pixel * u_upp);
   outColor = vec4(s.t, s.bright, s.amount, 1.0);
 #else
   vec3 sum = vec3(0.0);
@@ -225,7 +278,7 @@ void main() {
     for (int sx = 0; sx < u_aa; sx++) {
       // Sub-pixel grid offsets in (-0.5, 0.5), centered in each cell.
       vec2 off = (vec2(float(sx), float(sy)) + 0.5) * inv - 0.5;
-      sum += colorize(shade(u_center + (pixel + off) * u_upp));
+      sum += colorize(shade((pixel + off) * u_upp));
     }
   }
   outColor = vec4(sum * inv * inv, 1.0);

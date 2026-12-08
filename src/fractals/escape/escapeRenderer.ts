@@ -1,5 +1,6 @@
 // Renders escape-time fractals with a full-screen fragment shader. One
-// program is compiled per (formula, julia, coloring) combination and cached.
+// program is compiled per (formula, julia, coloring, values, df64)
+// combination, on first use, and cached.
 
 import { hexToRgb } from '../../color/palette';
 import {
@@ -10,7 +11,9 @@ import {
   TRAP_SHAPE_IDS,
   type TrapShape,
 } from '../../core/state';
+import { split64 } from '../../render/df64';
 import { FULLSCREEN_VS, createProgram, drawFullscreen, uniformGetter } from '../../render/gl';
+import { buildShader } from '../../render/shaderIncludes';
 import { type FormulaKey, formulaInfo } from './formulas';
 import fragTemplate from './escape.frag.glsl?raw';
 import recolorSrc from './recolor.frag.glsl?raw';
@@ -33,6 +36,11 @@ export interface EscapeParams {
   trap: [number, number];
   trapSize: number;
   stripeDensity: number;
+  /**
+   * Iterate in df64 (double-float) for deep zoom. Ignored for Multibrot, and
+   * when no df64 guard level works on this GPU (see dfGuard).
+   */
+  double: boolean;
 }
 
 /** Where to draw, in device pixels (origin at the canvas's lower-left). */
@@ -48,25 +56,43 @@ interface Compiled {
   u: (name: string) => WebGLUniformLocation | null;
 }
 
+/** Formulas with a df64 version in the shader (see iterateDF). */
+export function supportsDouble(formula: FormulaKey): boolean {
+  return formula !== 'multibrot';
+}
+
 export class EscapeRenderer {
   private programs = new Map<string, Compiled>();
   private vao: WebGLVertexArrayObject;
+  /**
+   * df64 guard level that works on this GPU (from the df64 probe), or null if
+   * none does, in which case everything renders in single precision.
+   */
+  dfGuard: number | null = null;
 
   constructor(private gl: WebGL2RenderingContext) {
     this.vao = gl.createVertexArray();
     this.floatTargets = gl.getExtension('EXT_color_buffer_float') !== null;
   }
 
-  private program(formula: FormulaKey, julia: boolean, coloring: Coloring, values = false): Compiled {
-    const key = `${formula}:${julia}:${coloring}:${values}`;
+  /** Whether `params` will actually render in df64. */
+  usesDouble(params: Pick<EscapeParams, 'double' | 'formula'>): boolean {
+    return params.double && this.dfGuard !== null && supportsDouble(params.formula);
+  }
+
+  private program(params: EscapeParams, values: boolean): Compiled {
+    const df = this.usesDouble(params);
+    const key = `${params.formula}:${params.julia}:${params.coloring}:${values}:${df}`;
     let p = this.programs.get(key);
     if (!p) {
-      const defines =
-        `#define FORMULA ${formulaInfo(formula).id}\n` +
-        `#define JULIA ${julia ? 1 : 0}\n` +
-        `#define COLORING ${COLORING_IDS[coloring]}\n` +
-        `#define VALUES ${values ? 1 : 0}\n`;
-      const src = fragTemplate.replace(/^(#version[^\n]*\n)/, `$1${defines}`);
+      const src = buildShader(fragTemplate, {
+        FORMULA: formulaInfo(params.formula).id,
+        JULIA: params.julia ? 1 : 0,
+        COLORING: COLORING_IDS[params.coloring],
+        VALUES: values ? 1 : 0,
+        DF: df ? 1 : 0,
+        DF_GUARD: this.dfGuard ?? 1,
+      });
       const prog = createProgram(this.gl, FULLSCREEN_VS, src);
       p = { prog, u: uniformGetter(this.gl, prog) };
       this.programs.set(key, p);
@@ -170,12 +196,15 @@ export class EscapeRenderer {
     values: boolean,
   ): void {
     const { gl } = this;
-    const { prog, u } = this.program(params.formula, params.julia, params.coloring, values);
+    const { prog, u } = this.program(params, values);
     gl.viewport(rect.x, rect.y, rect.w, rect.h);
     gl.useProgram(prog);
     gl.uniform2f(u('u_origin'), rect.x, rect.y);
     gl.uniform2f(u('u_resolution'), rect.w, rect.h);
     gl.uniform2f(u('u_center'), center[0], center[1]);
+    gl.uniform4f(u('u_centerDF'), ...split64(center[0]), ...split64(center[1]));
+    gl.uniform4f(u('u_cDF'), ...split64(params.c[0]), ...split64(params.c[1]));
+    gl.uniform1f(u('u_one'), 1);
     gl.uniform1f(u('u_upp'), upp);
     gl.uniform1i(u('u_maxIter'), params.maxIter);
     gl.uniform2f(u('u_c'), params.c[0], params.c[1]);

@@ -27,6 +27,7 @@ export interface ProbeResult {
 }
 
 const SIDE = 8; // 8x8 = 64 cases per pass
+const ORBIT_ITERS = 50;
 
 function rng(seed: number) {
   return () => {
@@ -64,6 +65,7 @@ export function probeDf64(gl: WebGL2RenderingContext, guard: number): ProbeResul
     gl.useProgram(prog);
     gl.uniform1f(u('u_one'), 1);
     gl.uniform1i(u('u_mode'), mode);
+    gl.uniform1i(u('u_iters'), ORBIT_ITERS);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, inTex);
     gl.uniform1i(u('u_in'), 0);
@@ -107,7 +109,7 @@ export function probeDf64(gl: WebGL2RenderingContext, guard: number): ProbeResul
       const [x0, y0] = cs[i];
       let x = 0;
       let y = 0;
-      for (let k = 0; k < 50; k++) [x, y] = [x * x - y * y + x0, 2 * x * y + y0];
+      for (let k = 0; k < ORBIT_ITERS; k++) [x, y] = [x * x - y * y + x0, 2 * x * y + y0];
       orbit = Math.max(orbit, Math.hypot(xh + xl - x, yh + yl - y));
     });
 
@@ -125,10 +127,16 @@ export function probeDf64(gl: WebGL2RenderingContext, guard: number): ProbeResul
   }
 }
 
-/** The lowest guard level whose df64 math works on this GPU, or null if none does. */
+/**
+ * Guard levels the app tries, in order. Level 0 only saves a few
+ * instructions and is known to fail under ANGLE/Direct3D, so start at 1.
+ */
+const PICK_ORDER = [1, 2];
+
+/** The first guard level whose df64 math works on this GPU, or null if none does. */
 export function pickDfGuard(gl: WebGL2RenderingContext): { guard: number | null; results: ProbeResult[] } {
   const results: ProbeResult[] = [];
-  for (const g of DF_GUARDS) {
+  for (const g of PICK_ORDER) {
     try {
       const res = probeDf64(gl, g);
       results.push(res);
@@ -139,4 +147,27 @@ export function pickDfGuard(gl: WebGL2RenderingContext): { guard: number | null;
     }
   }
   return { guard: null, results };
+}
+
+const CACHE_KEY = 'zfractal.df64';
+
+/**
+ * pickDfGuard, remembered in localStorage per browser version and GPU, so
+ * the probe (a few shader compiles) runs only once per setup.
+ */
+export function pickDfGuardCached(gl: WebGL2RenderingContext): number | null {
+  const id = `${navigator.userAgent}|${gl.getParameter(gl.RENDERER)}|${gl.getParameter(gl.VERSION)}`;
+  try {
+    const cached = JSON.parse(localStorage.getItem(CACHE_KEY) ?? 'null');
+    if (cached && cached.id === id) return cached.guard;
+  } catch {
+    // Ignore a corrupt cache entry; it gets rewritten below.
+  }
+  const { guard } = pickDfGuard(gl);
+  try {
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ id, guard }));
+  } catch {
+    // Storage may be full or disabled; we'll just probe again next time.
+  }
+  return guard;
 }

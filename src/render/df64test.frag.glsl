@@ -7,6 +7,9 @@ precision highp float;
 
 uniform sampler2D u_in;  // RGBA32F, one test case per texel
 uniform int u_mode;      // 0: (a+b, a*b)  1: (a-b, a*a)  2: Mandelbrot orbit of c = texel
+// Orbit length. A uniform, not a constant, so Direct3D's compiler can't unroll
+// the loop into 50 copies (that made each probe take ~4 s to compile).
+uniform int u_iters;
 
 out vec4 outValue;
 
@@ -18,7 +21,7 @@ void main() {
     outValue = vec4(df_sub(v.xy, v.zw), df_mul(v.xy, v.xy));
   } else {
     vec4 z = vec4(0.0);
-    for (int i = 0; i < 50; i++) z = dfc_add(dfc_sqr(z), v);
+    for (int i = 0; i < u_iters; i++) z = dfc_add(dfc_sqr(z), v);
     outValue = z;
   }
 }

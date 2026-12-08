@@ -12,6 +12,8 @@ import {
   autoIterations,
 } from './fractals/escape/escapeRenderer';
 import { JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
+import { atPrecisionLimit, wantsDouble } from './core/precision';
+import { pickDfGuardCached } from './render/df64probe';
 import { Panel, type UiOptions } from './ui/panel';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
@@ -27,6 +29,13 @@ if (!gl) {
 }
 
 const renderer = new EscapeRenderer(gl);
+// Find a df64 guard level that survives this GPU's shader compiler (cached
+// after the first visit). Without one, zoom stays in single precision.
+try {
+  renderer.dfGuard = pickDfGuardCached(gl);
+} catch (err) {
+  console.warn('df64 probe failed; deep zoom disabled:', err);
+}
 
 const state: AppState = decodeState(location.hash, defaultState());
 const ui: UiOptions = {
@@ -35,7 +44,11 @@ const ui: UiOptions = {
   animateColors: false,
   animateSpeed: 0.1,
   animateFps: 30,
+  precision: 'auto',
 };
+
+/** Precision used by the last main render, for the HUD. */
+let lastPrecision = { double: false, atLimit: false };
 
 const palette = createPaletteTexture(gl, state.stops);
 const refreshPalette = () => updatePaletteTexture(gl, palette, state.stops);
@@ -59,6 +72,7 @@ function escapeParams(overrides: Partial<EscapeParams> = {}): EscapeParams {
     trap: [state.trapX, state.trapY],
     trapSize: state.trapSize,
     stripeDensity: state.stripeDensity,
+    double: false,
     ...overrides,
   };
 }
@@ -161,9 +175,11 @@ function renderMain(aa: number) {
     state.maxIter = autoIterations(currentZoom());
     panel.syncIterations();
   }
-  const params = escapeParams({ aa });
   const center: [number, number] = [state.view.cx, state.view.cy];
   const upp = unitsPerPixel(state.view, cssW, cssH) * (cssW / devW);
+  const params = escapeParams({ aa, double: wantsDouble(ui.precision, center[0], center[1], upp) });
+  const double = renderer.usesDouble(params);
+  lastPrecision = { double, atLimit: atPrecisionLimit(double, center[0], center[1], upp) };
   let drawn = false;
   if (recoloring()) {
     try {
@@ -220,6 +236,16 @@ function renderPreview() {
 const fmt = (n: number, digits: number) => n.toFixed(digits);
 const sign = (n: number) => (n < 0 ? '−' : '+');
 
+/** Why the image may be getting blocky, if it is. */
+function precisionNote(): string {
+  if (!lastPrecision.atLimit) return '';
+  if (lastPrecision.double) return '  · at its limit, deeper gets blocky';
+  if (formulaInfo(state.formula).key === 'multibrot') return '  · limit: Multibrot has no double mode';
+  if (renderer.dfGuard === null) return '  · limit: double math unavailable on this GPU';
+  if (ui.precision === 'single') return '  · limit: precision forced to single';
+  return '';
+}
+
 function updateHud() {
   hud.classList.remove('error');
   const v = state.view;
@@ -231,6 +257,7 @@ function updateHud() {
     `center  ${v.cx.toPrecision(16)}`,
     `        ${sign(v.cy)}${Math.abs(v.cy).toPrecision(16)}i`,
     `zoom    ${currentZoom().toExponential(2)}x   iterations ${state.maxIter}`,
+    `math    ${lastPrecision.double ? 'double (df64)' : 'single (float32)'}${precisionNote()}`,
   ];
   if (hoverPx) {
     const [x, y] = pixelToComplex(v, hoverPx[0], hoverPx[1], canvas.clientWidth, canvas.clientHeight);
