@@ -94,7 +94,11 @@ function fail(msg: string): never {
 async function run(gl: WebGL2RenderingContext) {
   const dbg = gl.getExtension('WEBGL_debug_renderer_info');
   const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-  report.env = `${navigator.userAgent}\nGPU: ${gpu}`;
+  report.env =
+    `${navigator.userAgent}\nGPU as reported by the browser: ${gpu}` +
+    (String(gpu).endsWith('or similar')
+      ? '\n(Firefox hides the real card name for privacy and shows a similar model; about:support has the real one.)'
+      : '');
   envEl.textContent = report.env;
 
   const renderer = new EscapeRenderer(gl);
