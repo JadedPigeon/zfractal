@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { CUSTOM, PALETTES } from '../src/color/palette';
 import { type AppState, defaultState } from '../src/core/state';
 import { decodeState, encodeState } from '../src/core/urlState';
 
@@ -18,6 +19,31 @@ describe('URL state', () => {
       colorOffset: 0.42,
     };
     expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+  });
+
+  it('round-trips color settings, including an edited gradient', () => {
+    const s: AppState = {
+      ...defaultState(),
+      coloring: 'trap',
+      colorMap: 'log',
+      palette: CUSTOM,
+      stops: [
+        { pos: 0, color: [255, 0, 0] },
+        { pos: 0.3333, color: [0, 128, 255] },
+      ],
+      insideColor: '#102030',
+      trapShape: 'circle',
+      trapX: 0.25,
+      trapY: -0.5,
+      trapSize: 0.75,
+    };
+    expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+  });
+
+  it('loads a preset palette by name', () => {
+    const s = decodeState('#pal=Fire', defaultState());
+    expect(s.palette).toBe('Fire');
+    expect(s.stops).toEqual(PALETTES.find((p) => p.name === 'Fire')!.stops);
   });
 
   it('round-trips the default state', () => {

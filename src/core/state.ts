@@ -1,8 +1,28 @@
 // Everything that describes what's on screen. Kept flat so the parameter
 // panel can bind to fields directly and the URL can carry all of it.
 
+import { type Stop, PALETTES, cloneStops } from '../color/palette';
 import { type FormulaKey, JULIA_HOME, formulaInfo } from '../fractals/escape/formulas';
 import type { View } from './view';
+
+/** How escaping points get their color. Values are the shader's COLORING define. */
+export const COLORINGS = {
+  'Smooth iterations': 'smooth',
+  'Distance (crisp edges)': 'distance',
+  'Orbit trap': 'trap',
+  'Stripes': 'stripe',
+} as const;
+export type Coloring = (typeof COLORINGS)[keyof typeof COLORINGS];
+export const COLORING_IDS: Record<Coloring, number> = { smooth: 0, distance: 1, trap: 2, stripe: 3 };
+
+/** How the smooth iteration count is stretched before it picks a palette color. */
+export const COLOR_MAPS = { Linear: 'linear', 'Square root': 'sqrt', Log: 'log' } as const;
+export type ColorMap = (typeof COLOR_MAPS)[keyof typeof COLOR_MAPS];
+export const COLOR_MAP_IDS: Record<ColorMap, number> = { linear: 0, sqrt: 1, log: 2 };
+
+export const TRAP_SHAPES = { Point: 'point', Cross: 'cross', Line: 'line', Circle: 'circle' } as const;
+export type TrapShape = (typeof TRAP_SHAPES)[keyof typeof TRAP_SHAPES];
+export const TRAP_SHAPE_IDS: Record<TrapShape, number> = { point: 0, cross: 1, line: 2, circle: 3 };
 
 export interface AppState {
   formula: FormulaKey;
@@ -14,11 +34,27 @@ export interface AppState {
   view: View;
   autoIter: boolean;
   maxIter: number;
+
+  coloring: Coloring;
+  colorMap: ColorMap;
+  /** Preset name, or CUSTOM once the gradient has been edited. */
+  palette: string;
+  stops: Stop[];
+  /** Color of points inside the set (and of edges in distance mode). */
+  insideColor: string;
   /** Smoothed iterations per full trip through the palette. */
   colorCycle: number;
   /** Palette shift, 0..1. */
   colorOffset: number;
-  palette: string;
+  /** Distance mode: width of the dark edge band, in pixels. */
+  edgeWidth: number;
+  trapShape: TrapShape;
+  trapX: number;
+  trapY: number;
+  /** Circle trap radius. */
+  trapSize: number;
+  /** Stripes: how many stripes per turn around the origin. */
+  stripeDensity: number;
 }
 
 export function defaultState(): AppState {
@@ -31,9 +67,19 @@ export function defaultState(): AppState {
     view: { ...formulaInfo('mandelbrot').home },
     autoIter: true,
     maxIter: 200,
+    coloring: 'smooth',
+    colorMap: 'linear',
+    palette: PALETTES[0].name,
+    stops: cloneStops(PALETTES[0].stops),
+    insideColor: '#000000',
     colorCycle: 48,
     colorOffset: 0,
-    palette: 'Ocean fire',
+    edgeWidth: 2,
+    trapShape: 'cross',
+    trapX: 0,
+    trapY: 0,
+    trapSize: 0.5,
+    stripeDensity: 5,
   };
 }
 

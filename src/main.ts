@@ -4,8 +4,13 @@ import { type AppState, defaultState, homeView } from './core/state';
 import { decodeState, encodeState } from './core/urlState';
 import { type View, pixelToComplex, unitsPerPixel, zoomLevel } from './core/view';
 import { addBookmark, loadBookmarks, makeThumbnail, removeBookmark } from './core/bookmarks';
-import { PALETTES, createPaletteTexture, updatePaletteTexture } from './color/palette';
-import { EscapeRenderer, type Rect, autoIterations } from './fractals/escape/escapeRenderer';
+import { CUSTOM, createPaletteTexture, presetStops, updatePaletteTexture } from './color/palette';
+import {
+  type EscapeParams,
+  EscapeRenderer,
+  type Rect,
+  autoIterations,
+} from './fractals/escape/escapeRenderer';
 import { JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
 import { Panel, type UiOptions } from './ui/panel';
 
@@ -24,10 +29,33 @@ if (!gl) {
 const renderer = new EscapeRenderer(gl);
 
 const state: AppState = decodeState(location.hash, defaultState());
-const ui: UiOptions = { juliaPreview: true, antialias: 2 };
+const ui: UiOptions = { juliaPreview: true, antialias: 2, animateColors: false, animateSpeed: 0.1 };
 
-const paletteStops = (name: string) => (PALETTES.find((p) => p.name === name) ?? PALETTES[0]).stops;
-const palette = createPaletteTexture(gl, paletteStops(state.palette));
+const palette = createPaletteTexture(gl, state.stops);
+const refreshPalette = () => updatePaletteTexture(gl, palette, state.stops);
+
+/** Shader parameters for the current state, with optional overrides. */
+function escapeParams(overrides: Partial<EscapeParams> = {}): EscapeParams {
+  return {
+    formula: state.formula,
+    julia: state.julia,
+    c: [state.cRe, state.cIm],
+    power: state.power,
+    maxIter: state.maxIter,
+    aa: 1,
+    coloring: state.coloring,
+    colorMap: state.colorMap,
+    colorScale: 1 / state.colorCycle,
+    colorOffset: state.colorOffset,
+    insideColor: state.insideColor,
+    edgeWidth: state.edgeWidth,
+    trapShape: state.trapShape,
+    trap: [state.trapX, state.trapY],
+    trapSize: state.trapSize,
+    stripeDensity: state.stripeDensity,
+    ...overrides,
+  };
+}
 
 /** View to return to when leaving a Julia set. */
 let parentView: View | null = null;
@@ -109,16 +137,7 @@ function renderMain(aa: number) {
     panel.syncIterations();
   }
   renderer.render(
-    {
-      formula: state.formula,
-      julia: state.julia,
-      c: [state.cRe, state.cIm],
-      power: state.power,
-      maxIter: state.maxIter,
-      colorScale: 1 / state.colorCycle,
-      colorOffset: state.colorOffset,
-      aa,
-    },
+    escapeParams({ aa }),
     [state.view.cx, state.view.cy],
     unitsPerPixel(state.view, cssW, cssH) * (cssW / devW),
     { x: 0, y: 0, w: devW, h: devH },
@@ -155,16 +174,7 @@ function renderPreview() {
     (pinnedC ? 'pinned · Space unpins · click to open' : 'Space pins · J or click to open');
 
   renderer.render(
-    {
-      formula: state.formula,
-      julia: true,
-      c,
-      power: state.power,
-      maxIter: 300,
-      colorScale: 1 / state.colorCycle,
-      colorOffset: state.colorOffset,
-      aa: 1,
-    },
+    escapeParams({ julia: true, c, maxIter: 300 }),
     [JULIA_HOME.cx, JULIA_HOME.cy],
     (2 * JULIA_HOME.radius) / size,
     rect,
@@ -221,13 +231,12 @@ function scheduleUrlUpdate() {
 }
 
 function applyHash(hash: string) {
-  const prevPalette = state.palette;
   // The panel is bound to this object, so update it in place.
   Object.assign(state, decodeState(hash, defaultState()));
   parentView = null;
   pinnedC = null;
-  if (state.palette !== prevPalette) updatePaletteTexture(gl!, palette, paletteStops(state.palette));
-  panel.sync(state);
+  refreshPalette();
+  panel.sync();
   requestRender();
 }
 
@@ -241,7 +250,7 @@ function openJulia(c: [number, number]) {
   [state.cRe, state.cIm] = c;
   state.view = homeView(state);
   pinnedC = null;
-  panel.sync(state);
+  panel.sync();
   requestRender();
 }
 
@@ -249,7 +258,7 @@ function leaveJulia() {
   state.julia = false;
   state.view = parentView ?? homeView(state);
   parentView = null;
-  panel.sync(state);
+  panel.sync();
   requestRender();
 }
 
@@ -268,7 +277,7 @@ const panel = new Panel(state, ui, {
       state.view = homeView(state);
       parentView = null;
       pinnedC = null;
-      panel.sync(state);
+      panel.sync();
     } else if (kind === 'julia') {
       if (state.julia) {
         parentView = { ...state.view };
@@ -277,9 +286,17 @@ const panel = new Panel(state, ui, {
         state.view = parentView ?? homeView(state);
         parentView = null;
       }
-      panel.sync(state);
+      panel.sync();
     } else if (kind === 'palette') {
-      updatePaletteTexture(gl, palette, paletteStops(state.palette));
+      // Picking a preset loads its stops; picking "Custom" keeps the current ones.
+      const stops = state.palette === CUSTOM ? null : presetStops(state.palette);
+      if (stops) state.stops = stops;
+      refreshPalette();
+      panel.sync();
+    } else if (kind === 'stops') {
+      refreshPalette();
+    } else if (kind === 'animate') {
+      if (ui.animateColors) startColorAnimation();
     }
     requestRender();
   },
@@ -316,6 +333,26 @@ const panel = new Panel(state, ui, {
   },
 });
 panel.setBookmarks(loadBookmarks());
+
+// ---------------------------------------------------------------- color animation
+
+/**
+ * Shift the palette a little every frame. Each frame is a full redraw at
+ * draft quality; the sharp redraw happens once the animation is switched off.
+ */
+function startColorAnimation() {
+  let last = performance.now();
+  const tick = (now: number) => {
+    if (!ui.animateColors) return;
+    const dt = Math.min(0.1, (now - last) / 1000);
+    last = now;
+    state.colorOffset = (((state.colorOffset + ui.animateSpeed * dt) % 1) + 1) % 1;
+    panel.syncOffset();
+    requestRender();
+    requestAnimationFrame(tick);
+  };
+  requestAnimationFrame(tick);
+}
 
 // ---------------------------------------------------------------- input
 

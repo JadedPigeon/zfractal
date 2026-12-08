@@ -14,18 +14,125 @@ export interface Palette {
   stops: Stop[];
 }
 
+/** Name used when the stops don't match any preset. */
+export const CUSTOM = 'Custom';
+
+const preset = (name: string, entries: [number, string][]): Palette => ({
+  name,
+  stops: entries.map(([pos, hex]) => ({ pos, color: hexToRgb(hex) })),
+});
+
 export const PALETTES: Palette[] = [
-  {
-    name: 'Ocean fire',
-    stops: [
-      { pos: 0.0, color: [0, 7, 100] },
-      { pos: 0.16, color: [32, 107, 203] },
-      { pos: 0.42, color: [237, 255, 255] },
-      { pos: 0.6425, color: [255, 170, 0] },
-      { pos: 0.8575, color: [0, 2, 0] },
-    ],
-  },
+  preset('Ocean fire', [
+    [0.0, '#000764'],
+    [0.16, '#206bcb'],
+    [0.42, '#edffff'],
+    [0.6425, '#ffaa00'],
+    [0.8575, '#000200'],
+  ]),
+  preset('Fire', [
+    [0.0, '#000000'],
+    [0.2, '#5c0a00'],
+    [0.45, '#e03b00'],
+    [0.65, '#ffb000'],
+    [0.8, '#fff6c8'],
+    [0.9, '#a01e00'],
+  ]),
+  preset('Ice', [
+    [0.0, '#000814'],
+    [0.25, '#003566'],
+    [0.5, '#4cc9f0'],
+    [0.7, '#ffffff'],
+    [0.85, '#4361ee'],
+  ]),
+  preset('Sunset', [
+    [0.0, '#1a0533'],
+    [0.22, '#7b2d8e'],
+    [0.45, '#f25c54'],
+    [0.65, '#f7b267'],
+    [0.8, '#fff1d0'],
+    [0.92, '#3d1a5b'],
+  ]),
+  preset('Forest', [
+    [0.0, '#0b1d0e'],
+    [0.25, '#2d6a4f'],
+    [0.5, '#95d5b2'],
+    [0.65, '#e9f5db'],
+    [0.82, '#6b4423'],
+  ]),
+  preset('Copper', [
+    [0.0, '#140a06'],
+    [0.3, '#7a3e1d'],
+    [0.55, '#e8a36b'],
+    [0.7, '#fff0dc'],
+    [0.85, '#5a2d14'],
+  ]),
+  preset('Neon', [
+    [0.0, '#0d0221'],
+    [0.25, '#ff00a0'],
+    [0.5, '#0d0221'],
+    [0.75, '#00f0ff'],
+  ]),
+  preset('Rainbow', [
+    [0.0, '#ff0000'],
+    [1 / 6, '#ffff00'],
+    [2 / 6, '#00ff00'],
+    [3 / 6, '#00ffff'],
+    [4 / 6, '#0000ff'],
+    [5 / 6, '#ff00ff'],
+  ]),
+  preset('Grayscale', [
+    [0.0, '#000000'],
+    [0.5, '#ffffff'],
+  ]),
 ];
+
+export function hexToRgb(hex: string): RGB {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return [0, 0, 0];
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+export function rgbToHex([r, g, b]: RGB): string {
+  const h = (v: number) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0');
+  return `#${h(r)}${h(g)}${h(b)}`;
+}
+
+export function cloneStops(stops: Stop[]): Stop[] {
+  return stops.map((s) => ({ pos: s.pos, color: [...s.color] as RGB }));
+}
+
+export function presetStops(name: string): Stop[] | null {
+  const p = PALETTES.find((x) => x.name === name);
+  return p ? cloneStops(p.stops) : null;
+}
+
+/**
+ * Compact, URL-safe form: each stop is 4 digits of position (x10000)
+ * followed by 6 hex digits of color, joined with '-'.
+ */
+export function encodeStops(stops: Stop[]): string {
+  return [...stops]
+    .sort((a, b) => a.pos - b.pos)
+    .map((s) => {
+      const p = Math.min(9999, Math.max(0, Math.round(s.pos * 10000)));
+      return String(p).padStart(4, '0') + rgbToHex(s.color).slice(1);
+    })
+    .join('-');
+}
+
+/** Parse encodeStops output; returns null if it isn't valid. */
+export function decodeStops(s: string): Stop[] | null {
+  const parts = s.split('-');
+  const stops: Stop[] = [];
+  for (const part of parts) {
+    const m = /^(\d{4})([0-9a-f]{6})$/i.exec(part);
+    if (!m) return null;
+    stops.push({ pos: Number(m[1]) / 10000, color: hexToRgb(m[2]) });
+  }
+  return stops.length >= 2 ? stops : null;
+}
 
 /** Sample a cyclic palette at position t (any real number; wraps mod 1). */
 export function samplePalette(stops: Stop[], t: number): RGB {

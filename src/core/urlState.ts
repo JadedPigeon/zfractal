@@ -1,10 +1,25 @@
 // AppState <-> URL hash, so any view can be bookmarked, shared or reloaded.
 // Numbers use JS's shortest round-trip formatting, so nothing is lost.
+// Fields left at their defaults are mostly omitted to keep links short.
 
+import { CUSTOM, decodeStops, encodeStops, hexToRgb, presetStops, rgbToHex } from '../color/palette';
 import { isFormulaKey } from '../fractals/escape/formulas';
-import type { AppState } from './state';
+import {
+  type AppState,
+  COLORINGS,
+  COLOR_MAPS,
+  type Coloring,
+  type ColorMap,
+  TRAP_SHAPES,
+  type TrapShape,
+  defaultState,
+} from './state';
+
+const oneOf = <T extends string>(values: Record<string, T>, s: string | null): T | null =>
+  s !== null && (Object.values(values) as string[]).includes(s) ? (s as T) : null;
 
 export function encodeState(s: AppState): string {
+  const d = defaultState();
   const q = new URLSearchParams();
   q.set('f', s.formula);
   if (s.formula === 'multibrot') q.set('p', String(s.power));
@@ -17,9 +32,22 @@ export function encodeState(s: AppState): string {
   q.set('y', String(s.view.cy));
   q.set('r', String(s.view.radius));
   if (!s.autoIter) q.set('it', String(s.maxIter));
+
+  if (s.coloring !== d.coloring) q.set('cm', s.coloring);
+  if (s.colorMap !== d.colorMap) q.set('map', s.colorMap);
+  if (s.palette === CUSTOM) q.set('pg', encodeStops(s.stops));
+  else q.set('pal', s.palette);
+  if (s.insideColor !== d.insideColor) q.set('in', s.insideColor.slice(1));
   q.set('cc', String(s.colorCycle));
   if (s.colorOffset !== 0) q.set('co', String(s.colorOffset));
-  q.set('pal', s.palette);
+  if (s.coloring === 'distance') q.set('ew', String(s.edgeWidth));
+  if (s.coloring === 'trap') {
+    q.set('ts', s.trapShape);
+    q.set('tx', String(s.trapX));
+    q.set('ty', String(s.trapY));
+    if (s.trapShape === 'circle') q.set('tr', String(s.trapSize));
+  }
+  if (s.coloring === 'stripe') q.set('sd', String(s.stripeDensity));
   return q.toString();
 }
 
@@ -34,6 +62,23 @@ export function decodeState(hash: string, base: AppState): AppState {
   };
   const f = q.get('f');
   const it = q.get('it');
+
+  // Palette: an edited gradient travels as `pg`, a preset by name as `pal`.
+  let palette = base.palette;
+  let stops = base.stops;
+  const pg = q.get('pg');
+  const custom = pg ? decodeStops(pg) : null;
+  const preset = presetStops(q.get('pal') ?? '');
+  if (custom) {
+    palette = CUSTOM;
+    stops = custom;
+  } else if (preset) {
+    palette = q.get('pal')!;
+    stops = preset;
+  }
+
+  const inside = q.get('in');
+
   return {
     ...base,
     formula: f && isFormulaKey(f) ? f : base.formula,
@@ -48,8 +93,18 @@ export function decodeState(hash: string, base: AppState): AppState {
     },
     autoIter: it === null,
     maxIter: num('it', base.maxIter, (n) => n >= 1 && n <= 1e6),
+    coloring: oneOf<Coloring>(COLORINGS, q.get('cm')) ?? base.coloring,
+    colorMap: oneOf<ColorMap>(COLOR_MAPS, q.get('map')) ?? base.colorMap,
+    palette,
+    stops,
+    insideColor: inside && /^[0-9a-f]{6}$/i.test(inside) ? rgbToHex(hexToRgb(inside)) : base.insideColor,
     colorCycle: num('cc', base.colorCycle, (n) => n > 0),
     colorOffset: num('co', 0),
-    palette: q.get('pal') ?? base.palette,
+    edgeWidth: num('ew', base.edgeWidth, (n) => n > 0),
+    trapShape: oneOf<TrapShape>(TRAP_SHAPES, q.get('ts')) ?? base.trapShape,
+    trapX: num('tx', base.trapX),
+    trapY: num('ty', base.trapY),
+    trapSize: num('tr', base.trapSize, (n) => n >= 0),
+    stripeDensity: num('sd', base.stripeDensity, (n) => n > 0),
   };
 }

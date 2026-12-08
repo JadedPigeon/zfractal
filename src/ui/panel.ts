@@ -3,8 +3,9 @@
 
 import GUI, { type Controller } from 'lil-gui';
 import type { Bookmark } from '../core/bookmarks';
-import type { AppState } from '../core/state';
-import { PALETTES } from '../color/palette';
+import { type AppState, COLORINGS, COLOR_MAPS, TRAP_SHAPES } from '../core/state';
+import { CUSTOM, PALETTES } from '../color/palette';
+import { PaletteEditor } from '../color/paletteEditor';
 import { FORMULAS } from '../fractals/escape/formulas';
 
 /** Panel-only settings that aren't part of the shareable state. */
@@ -12,9 +13,12 @@ export interface UiOptions {
   juliaPreview: boolean;
   /** Anti-aliasing samples per pixel side, used once the view stops moving. */
   antialias: number;
+  animateColors: boolean;
+  /** Palette cycles per second while animating (negative runs backwards). */
+  animateSpeed: number;
 }
 
-export type ChangeKind = 'formula' | 'julia' | 'params' | 'palette' | 'ui';
+export type ChangeKind = 'formula' | 'julia' | 'coloring' | 'palette' | 'stops' | 'params' | 'ui' | 'animate';
 
 export interface PanelCallbacks {
   onChange: (kind: ChangeKind) => void;
@@ -29,13 +33,25 @@ export class Panel {
   readonly gui: GUI;
   private powerCtrl: Controller;
   private iterCtrl: Controller;
+  private offsetCtrl: Controller;
   private juliaParams: Controller[];
+  private distanceCtrls: Controller[];
+  private trapCtrls: Controller[];
+  private trapSizeCtrl: Controller;
+  private stripeCtrls: Controller[];
+  private colorMapCtrl: Controller;
+  private paletteEditor: PaletteEditor;
   private bookmarkList: HTMLDivElement;
   private onOpen: (b: Bookmark) => void;
   private onDelete: (b: Bookmark) => void;
 
-  constructor(state: AppState, ui: UiOptions, cb: PanelCallbacks) {
+  constructor(
+    private state: AppState,
+    ui: UiOptions,
+    cb: PanelCallbacks,
+  ) {
     const gui = (this.gui = new GUI({ title: 'zfractal' }));
+    const params = () => cb.onChange('params');
 
     // Dropdowns and checkboxes keep keyboard focus after a change, which
     // would swallow shortcuts like J and Space (and arrow keys would change
@@ -47,38 +63,73 @@ export class Panel {
 
     const formulaOptions = Object.fromEntries(FORMULAS.map((f) => [f.label, f.key]));
     gui.add(state, 'formula', formulaOptions).name('Fractal').onChange(() => cb.onChange('formula'));
-    this.powerCtrl = gui
-      .add(state, 'power', 2, 8, 0.01)
-      .name('Power n')
-      .onChange(() => cb.onChange('params'));
+    this.powerCtrl = gui.add(state, 'power', 2, 8, 0.01).name('Power n').onChange(params);
 
+    // ---- Julia
     const julia = gui.addFolder('Julia');
     julia.add(state, 'julia').name('Julia set').onChange(() => cb.onChange('julia'));
     this.juliaParams = [
-      julia.add(state, 'cRe', -2, 2, 0.0001).name('c (real)'),
-      julia.add(state, 'cIm', -2, 2, 0.0001).name('c (imag)'),
+      julia.add(state, 'cRe', -2, 2, 0.0001).name('c (real)').onChange(params),
+      julia.add(state, 'cIm', -2, 2, 0.0001).name('c (imag)').onChange(params),
     ];
-    for (const c of this.juliaParams) c.onChange(() => cb.onChange('params'));
     julia.add(ui, 'juliaPreview').name('Preview on hover').onChange(() => cb.onChange('ui'));
 
+    // ---- Iterations
     const iter = gui.addFolder('Iterations');
     iter.add(state, 'autoIter').name('Auto').onChange(() => {
-      this.sync(state);
-      cb.onChange('params');
+      this.sync();
+      params();
     });
-    this.iterCtrl = iter
-      .add(state, 'maxIter', 10, 20000, 1)
-      .name('Max')
-      .onChange(() => cb.onChange('params'));
+    this.iterCtrl = iter.add(state, 'maxIter', 10, 20000, 1).name('Max').onChange(params);
 
+    // ---- Color
     const color = gui.addFolder('Color');
     color
-      .add(state, 'palette', PALETTES.map((p) => p.name))
+      .add(state, 'coloring', COLORINGS)
+      .name('Coloring')
+      .onChange(() => {
+        this.sync();
+        cb.onChange('coloring');
+      });
+    const paletteCtrl = color
+      .add(state, 'palette', [...PALETTES.map((p) => p.name), CUSTOM])
       .name('Palette')
       .onChange(() => cb.onChange('palette'));
-    color.add(state, 'colorCycle', 2, 500, 1).name('Cycle length').onChange(() => cb.onChange('params'));
-    color.add(state, 'colorOffset', 0, 1, 0.001).name('Offset').onChange(() => cb.onChange('params'));
+    this.paletteEditor = new PaletteEditor(
+      () => this.state.stops,
+      () => {
+        if (this.state.palette !== CUSTOM) {
+          this.state.palette = CUSTOM;
+          paletteCtrl.updateDisplay();
+        }
+        cb.onChange('stops');
+      },
+    );
+    paletteCtrl.domElement.after(this.paletteEditor.element);
 
+    color.addColor(state, 'insideColor').name('Inside color').onChange(params);
+    color.add(state, 'colorCycle', 1, 500, 1).name('Cycle length').onChange(params);
+    this.offsetCtrl = color.add(state, 'colorOffset', 0, 1, 0.001).name('Offset').onChange(params);
+    this.colorMapCtrl = color.add(state, 'colorMap', COLOR_MAPS).name('Stretch').onChange(params);
+
+    this.distanceCtrls = [color.add(state, 'edgeWidth', 0.1, 20, 0.1).name('Edge width (px)').onChange(params)];
+
+    this.trapCtrls = [
+      color.add(state, 'trapShape', TRAP_SHAPES).name('Trap shape').onChange(() => {
+        this.sync();
+        params();
+      }),
+      color.add(state, 'trapX', -2, 2, 0.001).name('Trap x').onChange(params),
+      color.add(state, 'trapY', -2, 2, 0.001).name('Trap y').onChange(params),
+    ];
+    this.trapSizeCtrl = color.add(state, 'trapSize', 0, 2, 0.001).name('Circle radius').onChange(params);
+
+    this.stripeCtrls = [color.add(state, 'stripeDensity', 1, 20, 0.1).name('Stripe density').onChange(params)];
+
+    color.add(ui, 'animateColors').name('Animate colors').onChange(() => cb.onChange('animate'));
+    color.add(ui, 'animateSpeed', -1, 1, 0.01).name('Speed (cycles/s)');
+
+    // ---- View
     const view = gui.addFolder('View');
     view
       .add(ui, 'antialias', { Off: 1, '2×2 (4 samples)': 2, '3×3 (9 samples)': 3, '4×4 (16 samples)': 4 })
@@ -87,6 +138,7 @@ export class Panel {
     view.add({ reset: cb.onResetView }, 'reset').name('Reset view (R)');
     view.add({ copy: cb.onCopyLink }, 'copy').name('Copy link');
 
+    // ---- Bookmarks
     const marks = gui.addFolder('Bookmarks');
     marks.add({ save: cb.onSaveBookmark }, 'save').name('Save current view…');
     this.bookmarkList = document.createElement('div');
@@ -95,20 +147,32 @@ export class Panel {
     this.onOpen = cb.onOpenBookmark;
     this.onDelete = cb.onDeleteBookmark;
 
-    this.sync(state);
+    this.sync();
   }
 
   /** Re-read every field from state and update which controls apply. */
-  sync(state: AppState): void {
-    this.powerCtrl.show(state.formula === 'multibrot');
-    for (const c of this.juliaParams) c.enable(state.julia);
-    this.iterCtrl.enable(!state.autoIter);
+  sync(): void {
+    const s = this.state;
+    this.powerCtrl.show(s.formula === 'multibrot');
+    for (const c of this.juliaParams) c.enable(s.julia);
+    this.iterCtrl.enable(!s.autoIter);
+    for (const c of this.distanceCtrls) c.show(s.coloring === 'distance');
+    for (const c of this.trapCtrls) c.show(s.coloring === 'trap');
+    this.trapSizeCtrl.show(s.coloring === 'trap' && s.trapShape === 'circle');
+    for (const c of this.stripeCtrls) c.show(s.coloring === 'stripe');
+    this.colorMapCtrl.show(s.coloring !== 'trap');
     for (const c of this.gui.controllersRecursive()) c.updateDisplay();
+    this.paletteEditor.refresh();
   }
 
   /** Cheap update for the iteration count, which changes on every zoom. */
   syncIterations(): void {
     this.iterCtrl.updateDisplay();
+  }
+
+  /** Cheap update for the palette offset while colors animate. */
+  syncOffset(): void {
+    this.offsetCtrl.updateDisplay();
   }
 
   setBookmarks(list: Bookmark[]): void {
