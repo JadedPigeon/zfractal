@@ -42,8 +42,8 @@ body {
 /* Frame drawn over the corner of the canvas where the Julia preview renders. */
 #julia-preview {
   position: fixed;
-  right: 10px;
-  bottom: 10px;
+  left: 10px;
+  top: 10px;
   box-sizing: border-box;
   border: 1px solid rgba(255, 255, 255, 0.6);
   border-radius: 4px;
@@ -58,8 +58,8 @@ body {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: 100%;
-  margin-bottom: 4px;
+  top: 100%;
+  margin-top: 4px;
   padding: 3px 6px;
   border-radius: 4px;
   background: rgba(0, 0, 0, 0.55);

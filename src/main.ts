@@ -397,7 +397,8 @@ function renderPreview() {
   const sizeCss = previewSizeCss(cssW, cssH);
   const size = Math.round(sizeCss * dpr);
   const margin = Math.round(10 * dpr);
-  const rect: Rect = { x: canvas.width - size - margin, y: margin, w: size, h: size };
+  // Top-left corner (GL counts rows from the bottom), clear of the panel and HUD.
+  const rect: Rect = { x: margin, y: canvas.height - size - margin, w: size, h: size };
   previewFrame.style.width = previewFrame.style.height = `${sizeCss}px`;
   previewFrame.classList.toggle('pinned', pinnedC !== null);
   previewLabel.textContent =
