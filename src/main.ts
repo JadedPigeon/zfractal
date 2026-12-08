@@ -29,7 +29,13 @@ if (!gl) {
 const renderer = new EscapeRenderer(gl);
 
 const state: AppState = decodeState(location.hash, defaultState());
-const ui: UiOptions = { juliaPreview: true, antialias: 2, animateColors: false, animateSpeed: 0.1 };
+const ui: UiOptions = {
+  juliaPreview: true,
+  antialias: 2,
+  animateColors: false,
+  animateSpeed: 0.1,
+  animateFps: 30,
+};
 
 const palette = createPaletteTexture(gl, state.stops);
 const refreshPalette = () => updatePaletteTexture(gl, palette, state.stops);
@@ -67,11 +73,18 @@ let pinnedC: [number, number] | null = null;
 // ---------------------------------------------------------------- rendering
 
 let fullQueued = false;
+let recolorQueued = false;
 let previewQueued = false;
 /** True while things are changing: render 1 sample per pixel for speed. */
 let draft = true;
 let refineTimer = 0;
 const REFINE_DELAY_MS = 150;
+
+/**
+ * While colors animate (and the GPU allows it), the fractal is computed once
+ * into a buffer of raw values and each frame only recolors that buffer.
+ */
+const recoloring = () => ui.animateColors && renderer.canRecolor;
 
 /** Redraw now at draft quality, then once more at full quality when things settle. */
 function requestRender() {
@@ -79,7 +92,8 @@ function requestRender() {
   draft = true;
   schedule();
   clearTimeout(refineTimer);
-  if (ui.antialias > 1) {
+  // Animation frames are always draft quality, so there's nothing to refine.
+  if (ui.antialias > 1 && !ui.animateColors) {
     refineTimer = window.setTimeout(() => {
       draft = false;
       fullQueued = true;
@@ -93,6 +107,12 @@ function requestPreview() {
   schedule();
 }
 
+/** Redraw with a new palette offset only (used by color animation). */
+function requestRecolor() {
+  recolorQueued = true;
+  schedule();
+}
+
 let frameRequested = false;
 function schedule() {
   if (frameRequested) return;
@@ -101,10 +121,15 @@ function schedule() {
     frameRequested = false;
     try {
       if (fullQueued) {
-        fullQueued = previewQueued = false;
+        fullQueued = recolorQueued = previewQueued = false;
         renderMain(draft ? 1 : ui.antialias);
         renderPreview();
         scheduleUrlUpdate();
+      } else if (recolorQueued) {
+        recolorQueued = previewQueued = false;
+        if (recoloring()) renderer.recolor(state.insideColor, state.colorOffset, palette, canvas.width, canvas.height);
+        else renderMain(1);
+        renderPreview();
       } else if (previewQueued) {
         previewQueued = false;
         renderPreview();
@@ -136,13 +161,21 @@ function renderMain(aa: number) {
     state.maxIter = autoIterations(currentZoom());
     panel.syncIterations();
   }
-  renderer.render(
-    escapeParams({ aa }),
-    [state.view.cx, state.view.cy],
-    unitsPerPixel(state.view, cssW, cssH) * (cssW / devW),
-    { x: 0, y: 0, w: devW, h: devH },
-    palette,
-  );
+  const params = escapeParams({ aa });
+  const center: [number, number] = [state.view.cx, state.view.cy];
+  const upp = unitsPerPixel(state.view, cssW, cssH) * (cssW / devW);
+  let drawn = false;
+  if (recoloring()) {
+    try {
+      renderer.renderValues(params, center, upp, devW, devH);
+      renderer.recolor(state.insideColor, state.colorOffset, palette, devW, devH);
+      drawn = true;
+    } catch (err) {
+      // No float render targets after all: fall back to full redraws.
+      console.warn('Recoloring unavailable, animating with full redraws:', err);
+    }
+  }
+  if (!drawn) renderer.render(params, center, upp, { x: 0, y: 0, w: devW, h: devH }, palette);
   // The view (or the whole plane) may have changed under a still cursor.
   if (hoverPx) hoverC = pixelToComplex(state.view, hoverPx[0], hoverPx[1], cssW, cssH);
   updateHud();
@@ -337,19 +370,22 @@ panel.setBookmarks(loadBookmarks());
 // ---------------------------------------------------------------- color animation
 
 /**
- * Shift the palette a little every frame. Each frame is a full redraw at
- * draft quality; the sharp redraw happens once the animation is switched off.
+ * Shift the palette, at most ui.animateFps times a second. Frames only
+ * recolor stored values when the GPU supports it (see recoloring()); the
+ * sharp, anti-aliased redraw happens once the animation is switched off.
  */
 function startColorAnimation() {
   let last = performance.now();
   const tick = (now: number) => {
     if (!ui.animateColors) return;
+    requestAnimationFrame(tick);
+    // Small allowance so a 60 Hz display can hit 30 fps exactly.
+    if (now - last < 1000 / ui.animateFps - 2) return;
     const dt = Math.min(0.1, (now - last) / 1000);
     last = now;
     state.colorOffset = (((state.colorOffset + ui.animateSpeed * dt) % 1) + 1) % 1;
     panel.syncOffset();
-    requestRender();
-    requestAnimationFrame(tick);
+    requestRecolor();
   };
   requestAnimationFrame(tick);
 }

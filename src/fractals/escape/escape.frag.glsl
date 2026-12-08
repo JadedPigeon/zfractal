@@ -4,6 +4,7 @@
 //   FORMULA   0 Mandelbrot, 1 Burning Ship, 2 Tricorn, 3 Multibrot
 //   JULIA     0 = parameter plane (c = pixel), 1 = Julia set (z0 = pixel, c = u_c)
 //   COLORING  0 smooth iterations, 1 distance estimate, 2 orbit trap, 3 stripe average
+//   VALUES    1 = write raw Shade values (for recoloring) instead of colors
 precision highp float;
 
 uniform vec2 u_origin;       // lower-left corner of the target rectangle, device pixels
@@ -101,8 +102,28 @@ float trapDistance(vec2 z) {
   return abs(length(d) - u_trapSize);
 }
 
-/** Color of a single point of the plane. */
-vec3 shade(vec2 p) {
+/**
+ * What a point looks like, before the palette offset is applied:
+ *   t       palette position
+ *   bright  multiplier on the palette color
+ *   amount  0 = inside color, 1 = palette color (in between for edges)
+ * Splitting it out lets the VALUES variant store these numbers once and
+ * recolor them every frame while colors animate.
+ */
+struct Shade {
+  float t;
+  float bright;
+  float amount;
+};
+
+const Shade INSIDE = Shade(0.0, 1.0, 0.0);
+
+vec3 colorize(Shade s) {
+  return mix(u_inside, paletteAt(s.t + u_colorOffset) * s.bright, s.amount);
+}
+
+/** Shade of a single point of the plane. */
+Shade shade(vec2 p) {
 #if JULIA
   vec2 z = p;
   vec2 c = u_c;
@@ -117,7 +138,7 @@ vec3 shade(vec2 p) {
   float xq = c.x - 0.25;
   float q = xq * xq + c.y * c.y;
   if (q * (q + xq) <= 0.25 * c.y * c.y || (c.x + 1.0) * (c.x + 1.0) + c.y * c.y <= 0.0625) {
-    return u_inside;
+    return INSIDE;
   }
 #endif
 
@@ -160,11 +181,9 @@ vec3 shade(vec2 p) {
 
 #if COLORING == 2
   // Orbit trap: color by how close the orbit came to the trap shape.
-  float tt = -log2(trapMin + 1e-10) * 6.0 * u_colorScale + u_colorOffset;
-  vec3 col = paletteAt(tt);
-  return escaped ? col : col * 0.6;
+  return Shade(-log2(trapMin + 1e-10) * 6.0 * u_colorScale, escaped ? 1.0 : 0.6, 1.0);
 #else
-  if (!escaped) return u_inside;
+  if (!escaped) return INSIDE;
 
   float logZ = 0.5 * log(r2);
   // Continuous ("smooth") iteration count: removes the banding between levels.
@@ -178,31 +197,37 @@ vec3 shade(vec2 p) {
   float avgPrev = n > 1.0 ? stripePrev / (n - 1.0) : avg;
   float frac = clamp(log2(logZ / LOG_BAILOUT) / log2(degree()), 0.0, 1.0);
   float stripe = mix(avg, avgPrev, frac);
-  return paletteAt(stripe + mapIter(nu) * u_colorScale * 0.25 + u_colorOffset);
+  return Shade(stripe + mapIter(nu) * u_colorScale * 0.25, 1.0, 1.0);
 #else
-  vec3 col = paletteAt(mapIter(nu) * u_colorScale + u_colorOffset);
+  float t = mapIter(nu) * u_colorScale;
 #if COLORING == 1
   // Distance estimate to the set, d = |z| log|z| / |dz/dp|, in pixels.
   float jn = sqrt(0.5 * (dot(J[0], J[0]) + dot(J[1], J[1])));
   float distPx = (isinf(jn) || isnan(jn) || jn == 0.0) ? 0.0 : sqrt(r2) * logZ / jn / u_upp;
-  float edge = clamp(sqrt(distPx / u_edgeWidth), 0.0, 1.0);
-  col = mix(u_inside, col, edge);
+  return Shade(t, 1.0, clamp(sqrt(distPx / u_edgeWidth), 0.0, 1.0));
+#else
+  return Shade(t, 1.0, 1.0);
 #endif
-  return col;
 #endif
 #endif
 }
 
 void main() {
   vec2 pixel = gl_FragCoord.xy - u_origin - 0.5 * u_resolution;
+#if VALUES
+  // One sample per pixel, stored raw (needs a float render target).
+  Shade s = shade(u_center + pixel * u_upp);
+  outColor = vec4(s.t, s.bright, s.amount, 1.0);
+#else
   vec3 sum = vec3(0.0);
   float inv = 1.0 / float(u_aa);
   for (int sy = 0; sy < u_aa; sy++) {
     for (int sx = 0; sx < u_aa; sx++) {
       // Sub-pixel grid offsets in (-0.5, 0.5), centered in each cell.
       vec2 off = (vec2(float(sx), float(sy)) + 0.5) * inv - 0.5;
-      sum += shade(u_center + (pixel + off) * u_upp);
+      sum += colorize(shade(u_center + (pixel + off) * u_upp));
     }
   }
   outColor = vec4(sum * inv * inv, 1.0);
+#endif
 }

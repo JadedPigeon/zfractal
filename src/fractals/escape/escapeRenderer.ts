@@ -13,6 +13,7 @@ import {
 import { FULLSCREEN_VS, createProgram, drawFullscreen, uniformGetter } from '../../render/gl';
 import { type FormulaKey, formulaInfo } from './formulas';
 import fragTemplate from './escape.frag.glsl?raw';
+import recolorSrc from './recolor.frag.glsl?raw';
 
 export interface EscapeParams {
   formula: FormulaKey;
@@ -53,16 +54,18 @@ export class EscapeRenderer {
 
   constructor(private gl: WebGL2RenderingContext) {
     this.vao = gl.createVertexArray();
+    this.floatTargets = gl.getExtension('EXT_color_buffer_float') !== null;
   }
 
-  private program(formula: FormulaKey, julia: boolean, coloring: Coloring): Compiled {
-    const key = `${formula}:${julia}:${coloring}`;
+  private program(formula: FormulaKey, julia: boolean, coloring: Coloring, values = false): Compiled {
+    const key = `${formula}:${julia}:${coloring}:${values}`;
     let p = this.programs.get(key);
     if (!p) {
       const defines =
         `#define FORMULA ${formulaInfo(formula).id}\n` +
         `#define JULIA ${julia ? 1 : 0}\n` +
-        `#define COLORING ${COLORING_IDS[coloring]}\n`;
+        `#define COLORING ${COLORING_IDS[coloring]}\n` +
+        `#define VALUES ${values ? 1 : 0}\n`;
       const src = fragTemplate.replace(/^(#version[^\n]*\n)/, `$1${defines}`);
       const prog = createProgram(this.gl, FULLSCREEN_VS, src);
       p = { prog, u: uniformGetter(this.gl, prog) };
@@ -82,8 +85,92 @@ export class EscapeRenderer {
     rect: Rect,
     palette: WebGLTexture,
   ): void {
+    this.draw(params, center, upp, rect, palette, false);
+  }
+
+  /** True if this GPU can render to float textures, which recoloring needs. */
+  get canRecolor(): boolean {
+    return this.floatTargets;
+  }
+
+  /**
+   * Compute the fractal once into an offscreen float buffer (one sample per
+   * pixel). After this, recolor() can redraw it with a new palette offset
+   * without iterating again.
+   */
+  renderValues(params: EscapeParams, center: [number, number], upp: number, w: number, h: number): void {
     const { gl } = this;
-    const { prog, u } = this.program(params.formula, params.julia, params.coloring);
+    this.ensureValueTarget(w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.valueFbo);
+    this.draw(params, center, upp, { x: 0, y: 0, w, h }, null, true);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+
+  /** Color the stored values into the current framebuffer. */
+  recolor(insideColor: string, colorOffset: number, palette: WebGLTexture, w: number, h: number): void {
+    const { gl } = this;
+    if (!this.recolorProg) {
+      const prog = createProgram(gl, FULLSCREEN_VS, recolorSrc);
+      this.recolorProg = { prog, u: uniformGetter(gl, prog) };
+    }
+    const { prog, u } = this.recolorProg;
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(prog);
+    const [r, g, b] = hexToRgb(insideColor);
+    gl.uniform3f(u('u_inside'), r / 255, g / 255, b / 255);
+    gl.uniform1f(u('u_colorOffset'), colorOffset);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, palette);
+    gl.uniform1i(u('u_palette'), 0);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.valueTex);
+    gl.uniform1i(u('u_values'), 1);
+    drawFullscreen(gl, this.vao);
+    // Unbind so the next renderValues() never writes to a bound texture.
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
+  private floatTargets: boolean;
+  private valueTex: WebGLTexture | null = null;
+  private valueFbo: WebGLFramebuffer | null = null;
+  private valueSize = [0, 0];
+  private recolorProg: Compiled | null = null;
+
+  private ensureValueTarget(w: number, h: number): void {
+    const { gl } = this;
+    if (this.valueTex && this.valueSize[0] === w && this.valueSize[1] === h) return;
+    if (!this.valueTex) {
+      this.valueTex = gl.createTexture();
+      this.valueFbo = gl.createFramebuffer();
+    }
+    gl.bindTexture(gl.TEXTURE_2D, this.valueTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, w, h, 0, gl.RGBA, gl.FLOAT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.valueFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.valueTex, 0);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      this.floatTargets = false;
+      throw new Error(`Float render target not supported (status 0x${status.toString(16)})`);
+    }
+    this.valueSize = [w, h];
+  }
+
+  private draw(
+    params: EscapeParams,
+    center: [number, number],
+    upp: number,
+    rect: Rect,
+    palette: WebGLTexture | null,
+    values: boolean,
+  ): void {
+    const { gl } = this;
+    const { prog, u } = this.program(params.formula, params.julia, params.coloring, values);
     gl.viewport(rect.x, rect.y, rect.w, rect.h);
     gl.useProgram(prog);
     gl.uniform2f(u('u_origin'), rect.x, rect.y);

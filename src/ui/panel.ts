@@ -16,6 +16,8 @@ export interface UiOptions {
   animateColors: boolean;
   /** Palette cycles per second while animating (negative runs backwards). */
   animateSpeed: number;
+  /** Frame-rate cap for color animation. */
+  animateFps: number;
 }
 
 export type ChangeKind = 'formula' | 'julia' | 'coloring' | 'palette' | 'stops' | 'params' | 'ui' | 'animate';
@@ -128,6 +130,7 @@ export class Panel {
 
     color.add(ui, 'animateColors').name('Animate colors').onChange(() => cb.onChange('animate'));
     color.add(ui, 'animateSpeed', -1, 1, 0.01).name('Speed (cycles/s)');
+    color.add(ui, 'animateFps', 5, 60, 1).name('Max frame rate');
 
     // ---- View
     const view = gui.addFolder('View');
