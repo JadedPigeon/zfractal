@@ -23,6 +23,9 @@ test('GPU self-test page passes', async ({ page }) => {
   expect(errors).toEqual([]);
   expect(report.results.filter((r) => r.status === 'fail')).toEqual([]);
   expect(report.passed).toBeGreaterThan(0);
+  // Headless rendering is software with exact IEEE rounding, so every df64
+  // guard level should work here.
+  expect(report.results.filter((r) => r.name.startsWith('df64') && r.status !== 'pass')).toEqual([]);
 });
 
 test('app loads and renders without errors', async ({ page }) => {
