@@ -4,6 +4,7 @@
 import { type Stop, PALETTES, cloneStops } from '../color/palette';
 import { type FormulaKey, formulaInfo } from '../fractals/formulas';
 import { type Complex, rootsOfUnity } from '../fractals/newton/newtonMath';
+import { IFS_PRESETS, type IfsMap, cloneMaps } from '../fractals/ifs/ifsMath';
 import type { View } from './view';
 
 /** How escaping points get their color. Values are the shader's COLORING define. */
@@ -76,7 +77,20 @@ export interface AppState {
   customFormula: string;
   /** Starting z for the main picture, in terms of c, e.g. "0". */
   customStart: string;
+
+  // ---- IFS (chaos game)
+  ifsMaps: IfsMap[];
+  /** Probabilities by area (true) or from each map's weight. */
+  ifsAuto: boolean;
+  /** 0..1: how quickly points take on the color of the map that moved them. */
+  ifsColorSpeed: number;
+  ifsBrightness: number;
+  /** Higher lifts the faint parts. */
+  ifsGamma: number;
 }
+
+/** The IFS shown first: the Barnsley fern. */
+export const DEFAULT_IFS = IFS_PRESETS.find((p) => p.name === 'Barnsley fern')!;
 
 export function defaultState(): AppState {
   return {
@@ -108,6 +122,11 @@ export function defaultState(): AppState {
     shading: 0.5,
     customFormula: 'z^2 + c',
     customStart: '0',
+    ifsMaps: cloneMaps(DEFAULT_IFS.maps),
+    ifsAuto: DEFAULT_IFS.auto,
+    ifsColorSpeed: 0.5,
+    ifsBrightness: 1,
+    ifsGamma: 1.5,
   };
 }
 

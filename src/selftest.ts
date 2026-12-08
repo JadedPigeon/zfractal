@@ -3,7 +3,11 @@
 // agree. Results show on the page and are published on window.__selftest
 // for the Playwright test in e2e/.
 
-import { createPaletteTexture, presetStops, samplePalette } from './color/palette';
+import { type Stop, createPaletteTexture, paletteTextureData, presetStops, samplePalette } from './color/palette';
+import { Accumulator, type ChaosSpec, type ToneSettings, toneMap, whitePoint } from './fractals/ifs/chaos';
+import { ifsPreset } from './fractals/ifs/ifsMath';
+import { IfsToneMapper, IfsView, type PixelView, newWorker } from './fractals/ifs/ifsView';
+import type { JobRequest, WorkerMessage } from './fractals/ifs/job';
 import { COLORINGS, type Coloring, defaultState } from './core/state';
 import { unitsPerPixel } from './core/view';
 import { DF_GUARDS, DF_TOL, ORBIT_TOL, probeDf64 } from './render/df64probe';
@@ -478,6 +482,229 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
       return `${(100 * frac).toFixed(1)}% of pixels agree`;
     });
   }
+
+  await runIfs(gl, base.stops, palette, read, checkGl);
+}
+
+// ---------------------------------------------------------------- IFS
+
+/** Max per-channel difference allowed between the GPU tone map and the CPU one. */
+const TONE_TOLERANCE = 3;
+
+async function runIfs(
+  gl: WebGL2RenderingContext,
+  stops: Stop[],
+  palette: WebGLTexture,
+  read: () => Uint8Array,
+  checkGl: () => void,
+) {
+  const paletteData = paletteTextureData(stops);
+  const tone = new IfsToneMapper(gl);
+  const fern = ifsPreset('Barnsley fern')!;
+  const spec = (over: Partial<ChaosSpec> = {}): ChaosSpec => ({
+    maps: fern.maps,
+    autoWeights: fern.auto,
+    colorSpeed: 0.5,
+    cx: 0,
+    cy: 0,
+    upp: 2.2 / H,
+    width: W,
+    height: H,
+    seed: 1,
+    ...over,
+  });
+  const accumulate = (s: ChaosSpec, points: number) => {
+    const a = new Accumulator(s);
+    a.run(points);
+    return a.acc;
+  };
+  const pixelView = (s: ChaosSpec): PixelView => ({ cx: s.cx, cy: s.cy, upp: s.upp, width: s.width, height: s.height });
+  /** GPU picture (rows bottom-up) vs CPU picture (rows top-down): worst channel difference. */
+  const maxDiff = (gpu: Uint8Array, cpu: Uint8ClampedArray) => {
+    let worst = 0;
+    let at = 0;
+    for (let y = 0; y < H; y++) {
+      for (let i = 0; i < W * 4; i++) {
+        if (i % 4 === 3) continue;
+        const d = Math.abs(gpu[y * W * 4 + i] - cpu[(H - 1 - y) * W * 4 + i]);
+        if (d > worst) [worst, at] = [d, y * W + (i >> 2)];
+      }
+    }
+    return { worst, where: `(${at % W}, ${Math.floor(at / W)})` };
+  };
+  const toneCases: [string, ToneSettings, number][] = [
+    ['plain', { brightness: 1, gamma: 1, offset: 0, background: [0, 0, 0] }, 400_000],
+    ['gamma 2.2, offset 0.3', { brightness: 1, gamma: 2.2, offset: 0.3, background: [0, 0, 0] }, 400_000],
+    ['brightness 1.6, gray background', { brightness: 1.6, gamma: 1.5, offset: 0.7, background: [90, 60, 30] }, 400_000],
+    ['sparse early frame, gamma 3', { brightness: 0.8, gamma: 3, offset: 0, background: [20, 20, 40] }, 3_000],
+  ];
+  for (const [name, t, points] of toneCases) {
+    await test(`IFS tone map on the GPU matches the CPU (export) version: ${name}`, () => {
+      const s = spec();
+      const acc = accumulate(s, points);
+      const white = whitePoint(acc);
+      tone.upload(acc, W, H);
+      tone.draw(pixelView(s), pixelView(s), white, t, palette, { x: 0, y: 0, w: W, h: H });
+      checkGl();
+      const { worst, where } = maxDiff(read(), toneMap(acc, W, H, white, t, paletteData));
+      if (worst > TONE_TOLERANCE) fail(`differs by ${worst} at pixel ${where} (allowed ${TONE_TOLERANCE})`);
+      return `max difference ${worst}`;
+    });
+  }
+
+  await test('IFS frame shown after a pan lines up with the moved view', () => {
+    // A frame computed at one view, shown 13 pixels left and 7 up of it,
+    // must be the CPU picture shifted, with background where it has no data.
+    const t: ToneSettings = { brightness: 1, gamma: 1.5, offset: 0.2, background: [40, 0, 0] };
+    const s = spec();
+    const acc = accumulate(s, 400_000);
+    const white = whitePoint(acc);
+    const [dx, dy] = [13, 7];
+    const moved = { ...pixelView(s), cx: s.cx - dx * s.upp, cy: s.cy + dy * s.upp };
+    tone.upload(acc, W, H);
+    tone.draw(pixelView(s), moved, white, t, palette, { x: 0, y: 0, w: W, h: H });
+    checkGl();
+    const gpu = read();
+    const cpu = toneMap(acc, W, H, white, t, paletteData);
+    let worst = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        // Screen pixel (x, y), rows bottom-up, shows frame pixel (x - dx, y + dy).
+        const fx = x - dx;
+        const fy = y + dy;
+        const want = fx >= 0 && fy < H ? cpu.subarray(((H - 1 - fy) * W + fx) * 4) : t.background;
+        for (let k = 0; k < 3; k++) worst = Math.max(worst, Math.abs(gpu[(y * W + x) * 4 + k] - want[k]));
+      }
+    }
+    if (worst > TONE_TOLERANCE) fail(`shifted picture differs by up to ${worst}`);
+    return `max difference ${worst}`;
+  });
+
+  await test('IFS half-size draft is stretched in place, blending neighboring pixels', () => {
+    // CPU reference for the stretch: screen pixel x (center x + 0.5) sits at
+    // half-size position (x + 0.5) / 2; counts are blended between the two
+    // nearest half-size pixel centers in each direction (none past the edge).
+    const t: ToneSettings = { brightness: 1, gamma: 1.5, offset: 0.1, background: [0, 0, 30] };
+    const full = spec();
+    const [hw, hh] = [W / 2, H / 2];
+    const half = spec({ width: hw, height: hh, upp: full.upp * 2 });
+    const acc = accumulate(half, 400_000);
+    const white = whitePoint(acc);
+    const at = (i: number, j: number, k: number) => (i < 0 || j < 0 || i >= hw || j >= hh ? 0 : acc[2 * (j * hw + i) + k]);
+    const want = new Float32Array(2 * W * H);
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const u = (x + 0.5) / 2 - 0.5;
+        const v = (y + 0.5) / 2 - 0.5;
+        const [i, j] = [Math.floor(u), Math.floor(v)];
+        const [fu, fv] = [u - i, v - j];
+        for (let k = 0; k < 2; k++) {
+          want[2 * (y * W + x) + k] =
+            (1 - fv) * ((1 - fu) * at(i, j, k) + fu * at(i + 1, j, k)) + fv * ((1 - fu) * at(i, j + 1, k) + fu * at(i + 1, j + 1, k));
+        }
+      }
+    }
+    tone.upload(acc, hw, hh);
+    tone.draw(pixelView(half), pixelView(full), white, t, palette, { x: 0, y: 0, w: W, h: H });
+    checkGl();
+    const { worst, where } = maxDiff(read(), toneMap(want, W, H, white, t, paletteData));
+    if (worst > TONE_TOLERANCE) fail(`differs by ${worst} at pixel ${where}`);
+    return `max difference ${worst}`;
+  });
+
+  /** Run one job in a fresh worker and collect its messages until it's done. */
+  const runWorker = (req: JobRequest) =>
+    new Promise<WorkerMessage[]>((resolve, reject) => {
+      const worker = newWorker();
+      const msgs: WorkerMessage[] = [];
+      const timer = setTimeout(() => {
+        worker.terminate();
+        reject(new Error('worker timed out'));
+      }, 20_000);
+      worker.onerror = (e) => {
+        clearTimeout(timer);
+        worker.terminate();
+        reject(new Error(`worker failed: ${e.message}`));
+      };
+      worker.onmessage = (e: MessageEvent<WorkerMessage>) => {
+        const m = e.data;
+        msgs.push(m);
+        if (m.type === 'error' || ('done' in m && m.done)) {
+          clearTimeout(timer);
+          worker.terminate();
+          if (m.type === 'error') reject(new Error(m.message));
+          else resolve(msgs);
+        }
+      };
+      worker.postMessage(req);
+    });
+
+  await test('IFS worker computes the same counts as the main thread', async () => {
+    const s = spec();
+    const msgs = await runWorker({ type: 'job', id: 3, mode: 'full', spec: s, points: 1_000_000 });
+    const last = msgs.at(-1)!;
+    if (last.type !== 'frame') fail(`expected a frame, got ${last.type}`);
+    const want = accumulate(s, 1_000_000);
+    if (last.width !== W || last.height !== H) fail(`frame is ${last.width}x${last.height}`);
+    let differ = 0;
+    for (let i = 0; i < want.length; i++) if (last.acc[i] !== want[i]) differ++;
+    if (differ) fail(`${differ} of ${want.length} values differ`);
+    return `${last.points} points, identical`;
+  });
+
+  await test('IFS export (worker, CPU colors) matches the screen (GPU colors)', async () => {
+    const t: ToneSettings = { brightness: 1.2, gamma: 2, offset: 0.4, background: [10, 30, 50] };
+    const s = spec({ maps: ifsPreset('Heighway dragon')!.maps, autoWeights: true });
+    const msgs = await runWorker({ type: 'job', id: 4, mode: 'export', spec: s, tone: t, palette: paletteData, points: 500_000 });
+    const last = msgs.at(-1)!;
+    if (last.type !== 'image') fail(`expected an image, got ${last.type}`);
+    if (!msgs.some((m) => m.type === 'progress')) fail('no progress reports');
+    const acc = accumulate(s, 500_000);
+    tone.upload(acc, W, H);
+    tone.draw(pixelView(s), pixelView(s), whitePoint(acc), t, palette, { x: 0, y: 0, w: W, h: H });
+    checkGl();
+    const { worst, where } = maxDiff(read(), last.rgba);
+    if (worst > TONE_TOLERANCE) fail(`differs by ${worst} at pixel ${where}`);
+    return `max difference ${worst}`;
+  });
+
+  await test('IFS view: a quick draft first, then a full picture that finishes by itself', async () => {
+    let frames = 0;
+    let error = '';
+    const view = new IfsView(gl, () => frames++, (m) => (error = m));
+    const s = spec({ maps: ifsPreset('Sierpinski triangle')!.maps, autoWeights: true });
+    const waitFor = async (what: string, ok: () => boolean, ms: number) => {
+      const t0 = performance.now();
+      while (!ok()) {
+        if (error) fail(error);
+        if (performance.now() - t0 > ms) fail(`timed out waiting for ${what} (status ${JSON.stringify(view.status())})`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    view.request(s);
+    await waitFor('the draft', () => frames > 0, 5000);
+    const draft = view.status().phase;
+    if (draft !== 'draft') fail(`first frame was "${draft}", expected a draft`);
+    view.settle();
+    const t0 = performance.now();
+    await waitFor('the full picture', () => view.status().phase === 'finished', 15_000);
+    const secs = (performance.now() - t0) / 1000;
+    // Asking for the same picture again starts nothing new.
+    const before = frames;
+    view.request(s);
+    view.settle();
+    await new Promise((r) => setTimeout(r, 300));
+    if (frames !== before || view.busy) fail('asking again for a finished picture recomputed it');
+    view.present(pixelView(s), { brightness: 1, gamma: 1, offset: 0, background: [0, 0, 0] }, palette);
+    checkGl();
+    const px = read();
+    let lit = 0;
+    for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] > 30) lit++;
+    const points = view.status().points;
+    view.stop();
+    if (lit < 0.1 * W * H) fail(`picture looks empty (${lit} lit pixels)`);
+    return `${frames} frames, finished after ${secs.toFixed(1)} s with ${(points / 1e6).toFixed(1)}M points`;
+  });
 }
 
 // ---------------------------------------------------------------- df64 precision

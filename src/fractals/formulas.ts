@@ -1,11 +1,19 @@
 // Every fractal the app can draw. `family` says which renderer draws it;
 // `id` is that renderer's shader variant (FORMULA in escape.frag.glsl,
-// NOVA in newton.frag.glsl).
+// NOVA in newton.frag.glsl; unused for IFS).
 
 import type { View } from '../core/view';
 
-export type FormulaKey = 'mandelbrot' | 'burningShip' | 'tricorn' | 'multibrot' | 'custom' | 'newton' | 'nova';
-export type Family = 'escape' | 'newton';
+export type FormulaKey =
+  | 'mandelbrot'
+  | 'burningShip'
+  | 'tricorn'
+  | 'multibrot'
+  | 'custom'
+  | 'newton'
+  | 'nova'
+  | 'ifs';
+export type Family = 'escape' | 'newton' | 'ifs';
 
 export interface FormulaInfo {
   key: FormulaKey;
@@ -77,6 +85,15 @@ export const FORMULAS: FormulaInfo[] = [
     id: 1,
     home: { cx: -0.3, cy: 0, radius: 1.05 },
     juliaHome: { cx: 0, cy: 0, radius: 2 },
+  },
+  {
+    key: 'ifs',
+    label: 'IFS  (chaos game)',
+    family: 'ifs',
+    id: 0,
+    // The maps' reference square, [-1, 1]², with a little room around it.
+    home: { cx: 0, cy: 0, radius: 1.08 },
+    juliaHome: null,
   },
 ];
 

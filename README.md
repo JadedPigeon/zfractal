@@ -22,7 +22,15 @@ find as a link, a bookmark or a high-resolution PNG.
   out under the box, and every coloring mode works, distance estimation
   included (the derivatives are generated with the formula). Presets include
   Celtic, Perpendicular Burning Ship, Lambda, Magnet I and Sine.
-- Planned: IFS (chaos game) and L-systems.
+- **IFS (chaos game):** a few affine maps applied at random build up the
+  attractor as a density image with a soft, glowing look: brightness follows
+  the log of how often each pixel is hit, and each map tints the points it
+  moves. Presets: Sierpinski triangle and carpet, Barnsley fern, maple leaf,
+  Heighway dragon, Lévy C curve. Each map shows as the image of the dashed
+  reference square; drag its corners, its diamond corner (turn and resize)
+  or its center to reshape the fractal live. Up to 10 maps, with
+  probabilities by area or set by hand.
+- Planned: L-systems.
 
 **Deep zoom**
 - Switches automatically from 32-bit floats to double-float ("df64") math
@@ -50,6 +58,17 @@ find as a link, a bookmark or a high-resolution PNG.
 - PNG export at screen size, 1080p, 1440p, 4K or 8K, with progress and
   Cancel.
 
+**IFS rendering**
+- The chaos game runs in a Web Worker (tens of millions of points a second
+  on one CPU core), so the page stays smooth. While you drag, it shows quick
+  half-resolution drafts; when you let go, it sharpens, replacing the whole
+  picture each time (never half drawn), and stops by itself once the picture
+  stops changing, or after 12 seconds of work (deep zooms, where few points
+  land in view, may stay a little grainy).
+- The GPU only turns hit counts into colors, so changing the palette,
+  brightness or gamma is instant and doesn't restart anything.
+- Exports run their own chaos game at the export size.
+
 ## Controls
 
 | Action | How |
@@ -62,6 +81,8 @@ find as a link, a bookmark or a high-resolution PNG.
 | Open / leave the Julia set | J, or click the preview |
 | Move a Newton root | Drag its numbered marker |
 | Remove a Newton root | Double-click its marker |
+| Pick an IFS map to edit | Click inside its outline |
+| Reshape an IFS map | Drag a round corner (stretch, skew), the diamond (turn, resize) or the square (move) |
 
 Everything else is in the panel on the right.
 
@@ -88,8 +109,9 @@ npm run test:e2e  # browser tests in headless Firefox
 http://localhost:5173/selftest.html. It compiles and renders every shader
 variant on your own GPU and checks that the render paths agree with each
 other and with reference calculations on the CPU (for example, that Newton
-basins land on the same roots, that df64 math reaches double precision, and
-that typed versions of the built-in fractals draw the same pictures).
+basins land on the same roots, that df64 math reaches double precision,
+that typed versions of the built-in fractals draw the same pictures, and
+that IFS pictures colored on the GPU match the CPU-colored export).
 The headless browser tests use software rendering, so this page is the one
 that catches graphics-driver quirks.
 
@@ -106,6 +128,7 @@ src/
   fractals/formulas.ts  the list of fractals
   fractals/escape/      escape-time shader and renderer (incl. df64 deep zoom)
   fractals/newton/      Newton/Nova shader, renderer, root markers, CPU reference
+  fractals/ifs/         maps and presets, chaos game, worker, tone map, map editor
   formula/              parser and GLSL generator for typed formulas, presets
   render/               WebGL helpers, df64 math, driver probe, progressive rendering
   ui/panel.ts           the side panel

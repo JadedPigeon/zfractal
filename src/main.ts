@@ -4,7 +4,15 @@ import { type AppState, defaultState, homeView } from './core/state';
 import { decodeState, encodeState } from './core/urlState';
 import { type View, pixelToComplex, unitsPerPixel, zoomLevel } from './core/view';
 import { addBookmark, loadBookmarks, makeThumbnail, removeBookmark } from './core/bookmarks';
-import { CUSTOM, createPaletteTexture, presetStops, samplePalette, updatePaletteTexture } from './color/palette';
+import {
+  CUSTOM,
+  createPaletteTexture,
+  hexToRgb,
+  paletteTextureData,
+  presetStops,
+  samplePalette,
+  updatePaletteTexture,
+} from './color/palette';
 import {
   type EscapeParams,
   EscapeRenderer,
@@ -17,6 +25,10 @@ import { FormulaError } from './formula/parse';
 import { type Complex, MAX_ROOTS, MIN_ROOTS } from './fractals/newton/newtonMath';
 import { type NewtonParams, NewtonRenderer } from './fractals/newton/newtonRenderer';
 import { RootOverlay } from './fractals/newton/rootOverlay';
+import { type ChaosSpec, type ToneSettings, mapColor } from './fractals/ifs/chaos';
+import { cloneMaps, pickMap, stretch } from './fractals/ifs/ifsMath';
+import { IfsView, renderIfsImage } from './fractals/ifs/ifsView';
+import { MapOverlay } from './fractals/ifs/mapOverlay';
 import { atPrecisionLimit, wantsDouble } from './core/precision';
 import { pickDfGuardCached } from './render/df64probe';
 import type { Rect } from './render/gl';
@@ -61,6 +73,8 @@ const ui: UiOptions = {
   exportSize: 'screen',
   exportAA: 3,
   showRoots: true,
+  showMaps: true,
+  ifsMap: 1,
 };
 
 /** Precision used by the last main render, for the HUD. */
@@ -130,6 +144,43 @@ function newtonParams(overrides: Partial<NewtonParams> = {}): NewtonParams {
     ...overrides,
   };
 }
+
+const isIfs = () => formulaInfo(state.formula).family === 'ifs';
+
+/** The chaos game for the current maps and view, at w x h pixels of `upp` units each. */
+function ifsSpec(w: number, h: number, upp: number): ChaosSpec {
+  return {
+    maps: cloneMaps(state.ifsMaps),
+    autoWeights: state.ifsAuto,
+    colorSpeed: state.ifsColorSpeed,
+    cx: state.view.cx,
+    cy: state.view.cy,
+    upp,
+    width: w,
+    height: h,
+    seed: 1,
+  };
+}
+
+function ifsTone(): ToneSettings {
+  return {
+    brightness: state.ifsBrightness,
+    gamma: state.ifsGamma,
+    offset: state.colorOffset,
+    background: hexToRgb(state.insideColor),
+  };
+}
+
+/** IFS frames come from a worker; each one is shown on the next animation frame. */
+let ifsFrameQueued = false;
+const ifsView = new IfsView(
+  gl,
+  () => {
+    ifsFrameQueued = true;
+    schedule();
+  },
+  (message) => showError(new Error(message)),
+);
 
 /** A picture ready to draw, whichever renderer it needs. */
 interface Scene {
@@ -232,10 +283,15 @@ function requestRender() {
   schedule();
   clearTimeout(refineTimer);
   // Animation frames stay drafts; they sharpen once the animation stops.
-  if (!ui.animateColors) refineTimer = window.setTimeout(startRefinement, REFINE_DELAY_MS);
+  // (IFS colors are applied after the chaos game, so it sharpens anyway.)
+  if (!ui.animateColors || isIfs()) refineTimer = window.setTimeout(startRefinement, REFINE_DELAY_MS);
 }
 
 function startRefinement() {
+  if (isIfs()) {
+    ifsView.settle();
+    return;
+  }
   // Nothing to gain if the draft was already full resolution without AA.
   if (shownScale === 1 && ui.antialias === 1) return;
   const f = frameSetup(ui.antialias);
@@ -280,6 +336,7 @@ function schedule() {
         // The finished picture covers the preview's corner.
         if (!refinement) previewDue = true;
       }
+      if (ifsFrameQueued && isIfs()) presentIfs();
       if (previewDue) renderPreview();
       if (refinement) schedule();
     } catch (err) {
@@ -317,7 +374,42 @@ function frameSetup(aa: number) {
   return { scene, upp, w: devW, h: devH };
 }
 
+/** The IFS picture in device pixels for the current view (resizing the canvas if needed). */
+function ifsPixelView() {
+  const { cssW, cssH, devW, devH } = sizes();
+  if (canvas.width !== devW || canvas.height !== devH) {
+    canvas.width = devW;
+    canvas.height = devH;
+  }
+  const upp = unitsPerPixel(state.view, cssW, cssH) * (cssW / devW);
+  return { cx: state.view.cx, cy: state.view.cy, upp, width: devW, height: devH };
+}
+
+/** Ask for the IFS picture of the current state and show what's there now. */
+function renderIfs() {
+  const v = ifsPixelView();
+  ifsView.request(ifsSpec(v.width, v.height, v.upp));
+  presentIfs();
+  shownScale = 1;
+  lastPrecision = { double: false, atLimit: false };
+  if (hoverPx) hoverC = pixelToComplex(state.view, hoverPx[0], hoverPx[1], canvas.clientWidth, canvas.clientHeight);
+  updateRootOverlay();
+}
+
+/** Draw the newest IFS frame (it may be a moment behind the view). */
+function presentIfs() {
+  ifsFrameQueued = false;
+  ifsView.present(ifsPixelView(), ifsTone(), palette);
+  updateHud();
+  updateMapOverlay();
+}
+
 function renderDraft() {
+  if (isIfs()) {
+    renderIfs();
+    return;
+  }
+  ifsView.stop();
   const { scene, upp, w, h } = frameSetup(1);
   let drawn = false;
   if (recoloring()) {
@@ -354,6 +446,7 @@ function renderDraft() {
   if (hoverPx) hoverC = pixelToComplex(state.view, hoverPx[0], hoverPx[1], canvas.clientWidth, canvas.clientHeight);
   updateHud();
   updateRootOverlay();
+  updateMapOverlay();
 }
 
 /** Draw the next band of the full-quality picture, sized to REFINE_BAND_MS. */
@@ -424,8 +517,41 @@ function precisionNote(): string {
   return '';
 }
 
+/** "12.3M" style point counts. */
+function fmtCount(n: number): string {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)}G`;
+  if (n >= 1e6) return `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)}M`;
+  return `${Math.round(n / 1e3)}k`;
+}
+
+const IFS_PHASES = {
+  none: 'starting…',
+  draft: 'quick draft',
+  refining: 'sharpening',
+  finished: 'finished',
+  stopped: 'stopped at the time limit',
+};
+
+function ifsHudLines(): string[] {
+  const v = state.view;
+  const st = ifsView.status();
+  const lines = [
+    `IFS  ${state.ifsMaps.length} maps`,
+    `center  ${v.cx.toFixed(6)}, ${v.cy.toFixed(6)}`,
+    `zoom    ${zoomLevel(v, formulaInfo('ifs').home).toExponential(2)}x`,
+    `points  ${st.phase === 'none' ? '' : `${fmtCount(st.points)} · `}${IFS_PHASES[st.phase]}`,
+  ];
+  const wild = state.ifsMaps.findIndex((m) => stretch(m) >= 1);
+  if (wild >= 0) lines.push(`note    map ${wild + 1} doesn't shrink everything; the picture may blow up`);
+  return lines;
+}
+
 function updateHud() {
   hud.classList.remove('error');
+  if (isIfs()) {
+    hud.textContent = ifsHudLines().join('\n');
+    return;
+  }
   const v = state.view;
   const custom = state.formula === 'custom';
   const name = custom ? `z ← ${customCompiled.source.trim()}` : formulaInfo(state.formula).label;
@@ -482,6 +608,7 @@ function applyHash(hash: string) {
   Object.assign(state, decodeState(hash, defaultState()));
   parentView = null;
   pinnedC = null;
+  ui.ifsMap = Math.min(ui.ifsMap, state.ifsMaps.length);
   refreshPalette();
   compileCustom();
   panel.sync();
@@ -624,6 +751,10 @@ function renderStill(
   isCancelled?: () => boolean,
 ): Promise<ImageData | null> {
   const upp = unitsPerPixel(state.view, w, h);
+  if (isIfs()) {
+    // Its own chaos game at this size, in a separate worker.
+    return renderIfsImage(ifsSpec(w, h, upp), ifsTone(), paletteTextureData(state.stops), onProgress, isCancelled);
+  }
   const scene = makeScene({ aa, upp });
   return renderImage(gl, {
     width: w,
@@ -718,24 +849,37 @@ function startColorAnimation() {
 
 // ---------------------------------------------------------------- Newton roots
 
+/** A point of the plane -> client (CSS pixel) coordinates. */
+function planeToClient([x, y]: Complex): [number, number] {
+  const rect = canvas.getBoundingClientRect();
+  const upp = unitsPerPixel(state.view, rect.width, rect.height);
+  return [rect.left + rect.width / 2 + (x - state.view.cx) / upp, rect.top + rect.height / 2 - (y - state.view.cy) / upp];
+}
+
+function clientToPlane(clientX: number, clientY: number): Complex {
+  const rect = canvas.getBoundingClientRect();
+  return pixelToComplex(state.view, clientX - rect.left, clientY - rect.top, rect.width, rect.height);
+}
+
+/**
+ * CSS color of position t of the palette (shifted by the color offset),
+ * optionally mixed toward white so dark colors still show on a dark picture.
+ */
+function paletteCss(t: number, lighten = 0): string {
+  const [r, g, b] = samplePalette(state.stops, t + state.colorOffset).map((v) => v + (255 - v) * lighten);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+const forwardWheel = (e: WheelEvent) => {
+  e.preventDefault();
+  canvas.dispatchEvent(new WheelEvent('wheel', e));
+};
+
 const rootOverlay = new RootOverlay({
   getRoots: () => state.roots,
-  colorOf: (k) => {
-    const [r, g, b] = samplePalette(state.stops, k / state.roots.length + state.colorOffset);
-    return `rgb(${r}, ${g}, ${b})`;
-  },
-  toClient: ([x, y]) => {
-    const rect = canvas.getBoundingClientRect();
-    const upp = unitsPerPixel(state.view, rect.width, rect.height);
-    return [
-      rect.left + rect.width / 2 + (x - state.view.cx) / upp,
-      rect.top + rect.height / 2 - (y - state.view.cy) / upp,
-    ];
-  },
-  toComplex: (clientX, clientY) => {
-    const rect = canvas.getBoundingClientRect();
-    return pixelToComplex(state.view, clientX - rect.left, clientY - rect.top, rect.width, rect.height);
-  },
+  colorOf: (k) => paletteCss(k / state.roots.length),
+  toClient: planeToClient,
+  toComplex: clientToPlane,
   onMove: (k, z) => {
     state.roots[k] = z;
     updateRootOverlay();
@@ -750,10 +894,7 @@ const rootOverlay = new RootOverlay({
     panel.sync();
     requestRender();
   },
-  onWheel: (e) => {
-    e.preventDefault();
-    canvas.dispatchEvent(new WheelEvent('wheel', e));
-  },
+  onWheel: forwardWheel,
 });
 canvas.after(rootOverlay.element);
 
@@ -761,6 +902,43 @@ function updateRootOverlay() {
   // Only plain Newton: Nova's picture is the c-plane, where roots don't sit.
   rootOverlay.update(state.formula === 'newton' && ui.showRoots);
 }
+
+// ---------------------------------------------------------------- IFS maps
+
+const mapOverlay = new MapOverlay({
+  getMaps: () => state.ifsMaps,
+  getSelected: () => ui.ifsMap - 1,
+  colorOf: (k) => paletteCss(mapColor(k, state.ifsMaps.length), 0.4),
+  toClient: planeToClient,
+  toFrame: clientToPlane,
+  onEdit: (k, m) => {
+    state.ifsMaps[k] = m;
+    panel.syncIfsWeights();
+    requestRender();
+  },
+  onWheel: forwardWheel,
+});
+canvas.after(mapOverlay.element);
+
+function updateMapOverlay() {
+  mapOverlay.update(isIfs() && ui.showMaps);
+}
+
+// A click (not a drag) on a map's parallelogram picks it for editing.
+let pressedAt: [number, number] | null = null;
+canvas.addEventListener('pointerdown', (e) => (pressedAt = [e.clientX, e.clientY]));
+canvas.addEventListener('click', (e) => {
+  if (!isIfs() || !ui.showMaps || !pressedAt) return;
+  if (Math.hypot(e.clientX - pressedAt[0], e.clientY - pressedAt[1]) > 4) return;
+  const rect = canvas.getBoundingClientRect();
+  const tolerance = 8 * unitsPerPixel(state.view, rect.width, rect.height);
+  const k = pickMap(state.ifsMaps, clientToPlane(e.clientX, e.clientY), tolerance);
+  if (k >= 0 && k + 1 !== ui.ifsMap) {
+    ui.ifsMap = k + 1;
+    panel.sync();
+    updateMapOverlay();
+  }
+});
 
 // ---------------------------------------------------------------- input
 

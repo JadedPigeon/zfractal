@@ -17,7 +17,7 @@ test('GPU self-test page passes', async ({ page }) => {
   console.log(report.env);
   console.log(`passed ${report.passed}, failed ${report.failed}, skipped ${report.skipped}`);
   const interesting = (name: string) =>
-    name.startsWith('df64') || name.startsWith('double shows') || name.startsWith('Newton basins');
+    name.startsWith('df64') || name.startsWith('double shows') || name.startsWith('Newton basins') || name.startsWith('IFS view');
   for (const r of report.results.filter((x) => x.status !== 'pass' || interesting(x.name))) {
     console.log(`${r.status.toUpperCase()}  ${r.name}: ${r.detail}`);
   }
@@ -95,6 +95,68 @@ test('Export PNG downloads a screen-size PNG', async ({ page }) => {
   chunks.reduce((at, c) => (png.set(c, at), at + c.length), 0);
   expect(String.fromCharCode(...png.subarray(1, 4))).toBe('PNG');
   // Width and height sit at bytes 16-23 of the IHDR chunk.
+  const header = new DataView(png.buffer);
+  const size = page.viewportSize()!;
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
+  expect(header.getUint32(16)).toBe(Math.round(size.width * dpr));
+  expect(header.getUint32(20)).toBe(Math.round(size.height * dpr));
+  await expect(page.locator('#progress')).toBeHidden();
+
+  expect(errors).toEqual([]);
+});
+
+test('IFS: draws until finished; dragging a map edits it and the link', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+
+  await page.goto('/#f=ifs');
+  const hud = page.locator('#hud');
+  await expect(hud).toContainText('IFS  4 maps');
+  await expect(hud).toContainText('finished', { timeout: 60_000 });
+  const before = decodeURIComponent(page.url());
+  expect(before).toContain('im=');
+
+  // Pick a preset from the panel, then drag the selected map's center.
+  await page.locator('.lil-controller:visible', { hasText: 'Load preset' }).locator('select').selectOption('Heighway dragon');
+  await expect(hud).toContainText('IFS  2 maps');
+  await expect(hud).toContainText('finished', { timeout: 60_000 });
+  const handle = page.locator('.map-handle.move');
+  const box = (await handle.boundingBox())!;
+  const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  for (let i = 1; i <= 5; i++) await page.mouse.move(x + 6 * i, y - 3 * i);
+  await page.mouse.up();
+  await expect(hud).toContainText('finished', { timeout: 60_000 });
+  await expect(hud).not.toHaveClass(/error/);
+  // The first map moved (the dragon's first map starts centered at -0.373885, 0.160246);
+  // its shape and the second map stayed.
+  await expect.poll(() => decodeURIComponent(page.url())).toMatch(/im=0\.5,-0\.5,0\.5,0\.5,(?!-0\.373885,)[-\d.]+,[-\d.]+,1;/);
+  expect(decodeURIComponent(page.url())).toContain(';-0.5,-0.5,0.5,-0.5,0.373949,-0.053394,1');
+
+  expect(errors).toEqual([]);
+});
+
+test('IFS: Export PNG downloads a screen-size PNG', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+
+  await page.goto('/#f=ifs');
+  await expect(page.locator('#hud')).toContainText('IFS');
+  await page.getByText('Export', { exact: true }).click(); // open the folder
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { timeout: 100_000 }),
+    page.getByRole('button', { name: 'Export PNG' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/^zfractal-ifs-\d{8}-\d{6}\.png$/);
+  const stream = await download.createReadStream();
+  const chunks: Uint8Array[] = [];
+  for await (const c of stream) chunks.push(c as Uint8Array);
+  const png = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  chunks.reduce((at, c) => (png.set(c, at), at + c.length), 0);
   const header = new DataView(png.buffer);
   const size = page.viewportSize()!;
   const dpr = await page.evaluate(() => window.devicePixelRatio);

@@ -12,6 +12,15 @@ import { MAX_ROOTS, MIN_ROOTS, ROOT_PRESETS } from '../fractals/newton/newtonMat
 import type { FormulaError } from '../formula/parse';
 import { FORMULA_PRESETS } from '../formula/presets';
 import { FormulaEditor } from './formulaEditor';
+import {
+  IFS_PRESETS,
+  MAX_MAPS,
+  MIN_MAPS,
+  cloneMaps,
+  ifsPreset,
+  probabilities,
+  tidy,
+} from '../fractals/ifs/ifsMath';
 
 /** Panel-only settings that aren't part of the shareable state. */
 export interface UiOptions {
@@ -31,6 +40,10 @@ export interface UiOptions {
   exportAA: number;
   /** Newton: draw draggable markers on the roots. */
   showRoots: boolean;
+  /** IFS: draw the maps over the picture, with handles to edit them. */
+  showMaps: boolean;
+  /** IFS: the map being edited, counted from 1. */
+  ifsMap: number;
 }
 
 export type ChangeKind =
@@ -45,7 +58,11 @@ export type ChangeKind =
   /** The typed formula's text changed. */
   | 'customFormula'
   /** A formula preset was loaded (text and view). */
-  | 'customPreset';
+  | 'customPreset'
+  /** IFS maps or their probabilities changed (needs a new chaos game). */
+  | 'ifsMaps'
+  /** A different IFS map was picked for editing. */
+  | 'ifsSelect';
 
 export interface PanelCallbacks {
   onChange: (kind: ChangeKind) => void;
@@ -81,6 +98,17 @@ export class Panel {
   private showRootsCtrl: Controller;
   private addRootCtrl: Controller;
   private removeRootCtrl: Controller;
+  private iterFolder: GUI;
+  private aaCtrls: Controller[];
+  private precisionCtrl: Controller;
+  private insideCtrl: Controller;
+  private ifsFolder: GUI;
+  private ifsMapCtrl: Controller;
+  private ifsWeightCtrl: Controller;
+  private ifsAddCtrl: Controller;
+  private ifsRemoveCtrl: Controller;
+  /** The selected map's weight, as the panel edits it. */
+  private ifsWeight = { p: 1 };
   private paletteEditor: PaletteEditor;
   private bookmarkList: HTMLDivElement;
   private onOpen: (b: Bookmark) => void;
@@ -88,7 +116,7 @@ export class Panel {
 
   constructor(
     private state: AppState,
-    ui: UiOptions,
+    private ui: UiOptions,
     cb: PanelCallbacks,
   ) {
     const gui = (this.gui = new GUI({ title: 'zfractal' }));
@@ -178,6 +206,78 @@ export class Panel {
       });
     this.shadingCtrl = newton.add(state, 'shading', 0, 2, 0.01).name('Shading').onChange(params);
 
+    // ---- IFS
+    const ifs = (this.ifsFolder = gui.addFolder('Maps'));
+    const ifsChanged = () => {
+      this.sync();
+      cb.onChange('ifsMaps');
+    };
+    const ifsPick = { name: PICK };
+    ifs
+      .add(ifsPick, 'name', [PICK, ...IFS_PRESETS.map((p) => p.name)])
+      .name('Load preset')
+      .onChange((name: string) => {
+        const p = ifsPreset(name);
+        if (!p) return;
+        state.ifsMaps = cloneMaps(p.maps);
+        state.ifsAuto = p.auto;
+        ui.ifsMap = 1;
+        ifsPick.name = PICK;
+        ifsChanged();
+      });
+    ifs.add(ui, 'showMaps').name('Show maps').onChange(() => cb.onChange('ui'));
+    this.ifsMapCtrl = ifs
+      .add(ui, 'ifsMap', 1, MAX_MAPS, 1)
+      .name('Edit map')
+      .onChange(() => {
+        this.sync();
+        cb.onChange('ifsSelect');
+      });
+    ifs
+      .add(state, 'ifsAuto')
+      .name('Probability by area')
+      .onChange(ifsChanged);
+    this.ifsWeightCtrl = ifs
+      .add(this.ifsWeight, 'p', 0, 1, 0.001)
+      .name('Weight')
+      .onChange((p: number) => {
+        const m = state.ifsMaps[ui.ifsMap - 1];
+        if (m) m.p = p;
+        this.syncIfsWeights();
+        cb.onChange('ifsMaps');
+      });
+    this.ifsAddCtrl = ifs
+      .add(
+        {
+          add: () => {
+            if (state.ifsMaps.length >= MAX_MAPS) return;
+            // A copy of the selected map, nudged so it can be seen and grabbed.
+            const m = state.ifsMaps[ui.ifsMap - 1] ?? state.ifsMaps[0];
+            state.ifsMaps.push({ ...m, e: tidy(m.e + 0.15), f: tidy(m.f - 0.15) });
+            ui.ifsMap = state.ifsMaps.length;
+            ifsChanged();
+          },
+        },
+        'add',
+      )
+      .name('Add map (copy of this one)');
+    this.ifsRemoveCtrl = ifs
+      .add(
+        {
+          remove: () => {
+            if (state.ifsMaps.length <= MIN_MAPS) return;
+            state.ifsMaps.splice(ui.ifsMap - 1, 1);
+            ui.ifsMap = Math.min(ui.ifsMap, state.ifsMaps.length);
+            ifsChanged();
+          },
+        },
+        'remove',
+      )
+      .name('Remove this map');
+    ifs.add(state, 'ifsColorSpeed', 0, 1, 0.01).name('Color speed').onChange(() => cb.onChange('ifsMaps'));
+    ifs.add(state, 'ifsBrightness', 0.1, 3, 0.01).name('Brightness').onChange(params);
+    ifs.add(state, 'ifsGamma', 0.5, 5, 0.01).name('Gamma').onChange(params);
+
     // ---- Julia
     const julia = (this.juliaFolder = gui.addFolder('Julia'));
     julia.add(state, 'julia').name('Julia set').onChange(() => cb.onChange('julia'));
@@ -188,7 +288,7 @@ export class Panel {
     julia.add(ui, 'juliaPreview').name('Preview on hover').onChange(() => cb.onChange('ui'));
 
     // ---- Iterations
-    const iter = gui.addFolder('Iterations');
+    const iter = (this.iterFolder = gui.addFolder('Iterations'));
     iter.add(state, 'autoIter').name('Auto').onChange(() => {
       this.sync();
       params();
@@ -220,7 +320,7 @@ export class Panel {
     );
     paletteCtrl.domElement.after(this.paletteEditor.element);
 
-    color.addColor(state, 'insideColor').name('Inside color').onChange(params);
+    this.insideCtrl = color.addColor(state, 'insideColor').name('Inside color').onChange(params);
     this.cycleCtrl = color.add(state, 'colorCycle', 1, 500, 1).name('Cycle length').onChange(params);
     this.offsetCtrl = color.add(state, 'colorOffset', 0, 1, 0.001).name('Offset').onChange(params);
     this.colorMapCtrl = color.add(state, 'colorMap', COLOR_MAPS).name('Stretch').onChange(params);
@@ -245,11 +345,11 @@ export class Panel {
 
     // ---- View
     const view = gui.addFolder('View');
-    view
+    const aaCtrl = view
       .add(ui, 'antialias', { Off: 1, '2×2 (4 samples)': 2, '3×3 (9 samples)': 3, '4×4 (16 samples)': 4 })
       .name('Anti-aliasing')
       .onChange(() => cb.onChange('ui'));
-    view
+    this.precisionCtrl = view
       .add(ui, 'precision', { Auto: 'auto', 'Single (fast)': 'single', 'Double (deep zoom)': 'double' })
       .name('Precision')
       .onChange(() => cb.onChange('ui'));
@@ -267,9 +367,10 @@ export class Panel {
         '7680×4320 (8K)': '7680x4320',
       })
       .name('Size');
-    exp
+    const exportAACtrl = exp
       .add(ui, 'exportAA', { Off: 1, '2×2': 2, '3×3': 3, '4×4': 4 })
       .name('Anti-aliasing');
+    this.aaCtrls = [aaCtrl, exportAACtrl];
     exp.add({ export: cb.onExport }, 'export').name('Export PNG');
     exp.close();
 
@@ -309,16 +410,44 @@ export class Panel {
     // Newton and Nova. Nova always colors by iteration count, and its
     // picture is the c-plane, where root markers would be misleading.
     const byRoot = newton && s.newtonColoring === 'roots';
-    this.newtonFolder.show(!escape);
+    this.newtonFolder.show(f.family === 'newton');
     this.newtonColoringCtrl.show(newton);
     this.shadingCtrl.show(byRoot);
     this.showRootsCtrl.show(newton);
     this.addRootCtrl.enable(s.roots.length < MAX_ROOTS);
     this.removeRootCtrl.enable(s.roots.length > MIN_ROOTS);
-    this.cycleCtrl.show(!byRoot);
+
+    // IFS: no iterations, anti-aliasing or number precision; colors come
+    // from the maps, so no cycle length either.
+    const ifs = f.family === 'ifs';
+    this.ifsFolder.show(ifs);
+    this.iterFolder.show(!ifs);
+    for (const c of this.aaCtrls) c.show(!ifs);
+    this.precisionCtrl.show(!ifs);
+    this.cycleCtrl.show(!byRoot && !ifs);
+    this.insideCtrl.name(ifs ? 'Background' : 'Inside color');
+    if (ifs) {
+      this.ifsMapCtrl.max(s.ifsMaps.length);
+      this.ifsAddCtrl.enable(s.ifsMaps.length < MAX_MAPS);
+      this.ifsRemoveCtrl.enable(s.ifsMaps.length > MIN_MAPS);
+      this.syncIfsWeights();
+    }
 
     for (const c of this.gui.controllersRecursive()) c.updateDisplay();
     this.paletteEditor.refresh();
+  }
+
+  /** IFS: show the selected map's weight and resulting probability. */
+  syncIfsWeights(): void {
+    const s = this.state;
+    const k = Math.min(this.ui.ifsMap, s.ifsMaps.length) - 1;
+    const m = s.ifsMaps[k];
+    if (!m) return;
+    const prob = probabilities(s.ifsMaps, s.ifsAuto)[k];
+    this.ifsWeight.p = m.p;
+    this.ifsWeightCtrl.enable(!s.ifsAuto);
+    this.ifsWeightCtrl.name(`Weight (${(100 * prob).toFixed(prob < 0.1 ? 1 : 0)}% chance)`);
+    this.ifsWeightCtrl.updateDisplay();
   }
 
   /** Show (or clear) a mistake in the typed formula. */

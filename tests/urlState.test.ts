@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { CUSTOM, PALETTES } from '../src/color/palette';
 import { type AppState, defaultState } from '../src/core/state';
 import { decodeState, encodeState } from '../src/core/urlState';
+import { IFS_PRESETS, cloneMaps } from '../src/fractals/ifs/ifsMath';
 
 describe('URL state', () => {
   it('round-trips a full state exactly', () => {
@@ -67,6 +68,40 @@ describe('URL state', () => {
       customStart: 'c/2 + 1',
     };
     expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+  });
+
+  it('round-trips IFS settings, including edited maps', () => {
+    const maple = IFS_PRESETS.find((p) => p.name === 'Maple leaf')!;
+    const s: AppState = {
+      ...defaultState(),
+      formula: 'ifs',
+      view: { cx: 0.25, cy: -0.1, radius: 0.3 },
+      ifsMaps: [...cloneMaps(maple.maps), { a: 0.123457, b: -0.5, c: 1e-6, d: 0.3, e: -0.75, f: 0.000001, p: 0.42 }],
+      ifsAuto: true,
+      ifsColorSpeed: 0.85,
+      ifsBrightness: 1.7,
+      ifsGamma: 2.25,
+      insideColor: '#112233',
+    };
+    expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+    // Defaults too (probabilities by weight is written explicitly).
+    const d: AppState = { ...defaultState(), formula: 'ifs', view: { cx: 0, cy: 0, radius: 1.08 } };
+    expect(decodeState(encodeState(d), defaultState())).toEqual(d);
+    expect(encodeState(d)).toMatch(/(^|&)ia=0(&|$)/);
+  });
+
+  it('starts a bare IFS link at its home view with the default fern, and ignores bad maps', () => {
+    const s = decodeState('#f=ifs&im=1,2,3&ia=1&ics=5&ib=-1', defaultState());
+    expect(s.view).toEqual({ cx: 0, cy: 0, radius: 1.08 });
+    expect(s.ifsMaps).toEqual(defaultState().ifsMaps);
+    expect(s.ifsAuto).toBe(true);
+    expect(s.ifsColorSpeed).toBe(defaultState().ifsColorSpeed);
+    expect(s.ifsBrightness).toBe(defaultState().ifsBrightness);
+  });
+
+  it('keeps IFS fields out of other links', () => {
+    const hash = encodeState({ ...defaultState(), ifsAuto: true, ifsGamma: 3 });
+    expect(hash).not.toMatch(/(^|&)(im|ia|ics|ib|ig)=/);
   });
 
   it("starts at the fractal's home view when the link has no view", () => {

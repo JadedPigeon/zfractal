@@ -5,6 +5,7 @@
 import { CUSTOM, decodeStops, encodeStops, hexToRgb, presetStops, rgbToHex } from '../color/palette';
 import { formulaInfo, isFormulaKey } from '../fractals/formulas';
 import { decodeRoots, encodeRoots } from '../fractals/newton/newtonMath';
+import { decodeMaps, encodeMaps } from '../fractals/ifs/ifsMath';
 import {
   type AppState,
   COLORINGS,
@@ -65,6 +66,13 @@ export function encodeState(s: AppState): string {
     }
     if (s.newtonColoring !== d.newtonColoring) q.set('nc', s.newtonColoring);
     if (s.shading !== d.shading) q.set('sh', String(s.shading));
+  }
+  if (s.formula === 'ifs') {
+    q.set('im', encodeMaps(s.ifsMaps));
+    q.set('ia', s.ifsAuto ? '1' : '0');
+    if (s.ifsColorSpeed !== d.ifsColorSpeed) q.set('ics', String(s.ifsColorSpeed));
+    if (s.ifsBrightness !== d.ifsBrightness) q.set('ib', String(s.ifsBrightness));
+    if (s.ifsGamma !== d.ifsGamma) q.set('ig', String(s.ifsGamma));
   }
   return q.toString();
 }
@@ -140,6 +148,11 @@ export function decodeState(hash: string, base: AppState): AppState {
     // Kept as typed; a formula that doesn't parse is reported in the panel.
     customFormula: text('fx', base.customFormula),
     customStart: text('z0', base.customStart),
+    ifsMaps: decodeMaps(q.get('im') ?? '') ?? base.ifsMaps,
+    ifsAuto: q.has('ia') ? q.get('ia') === '1' : base.ifsAuto,
+    ifsColorSpeed: num('ics', base.ifsColorSpeed, (n) => n >= 0 && n <= 1),
+    ifsBrightness: num('ib', base.ifsBrightness, (n) => n > 0),
+    ifsGamma: num('ig', base.ifsGamma, (n) => n > 0),
   };
 }
 
