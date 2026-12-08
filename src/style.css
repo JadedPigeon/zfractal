@@ -98,7 +98,8 @@ body {
   color: #bbb;
 }
 
-.formula-row input {
+.formula-row input,
+.formula-row textarea {
   flex: 1;
   min-width: 0;
   padding: 3px 5px;
@@ -109,7 +110,19 @@ body {
   font: 12px ui-monospace, monospace;
 }
 
-.formula-row input.bad {
+/* The rules box is several lines tall: keep its label at the top. */
+.lsystem-editor .formula-row:has(textarea) {
+  align-items: flex-start;
+}
+
+.formula-row textarea {
+  resize: vertical;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.formula-row input.bad,
+.formula-row textarea.bad {
   border-color: #e06060;
 }
 

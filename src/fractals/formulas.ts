@@ -12,8 +12,9 @@ export type FormulaKey =
   | 'custom'
   | 'newton'
   | 'nova'
-  | 'ifs';
-export type Family = 'escape' | 'newton' | 'ifs';
+  | 'ifs'
+  | 'lsystem';
+export type Family = 'escape' | 'newton' | 'ifs' | 'lsystem';
 
 export interface FormulaInfo {
   key: FormulaKey;
@@ -92,6 +93,15 @@ export const FORMULAS: FormulaInfo[] = [
     family: 'ifs',
     id: 0,
     // The maps' reference square, [-1, 1]², with a little room around it.
+    home: { cx: 0, cy: 0, radius: 1.08 },
+    juliaHome: null,
+  },
+  {
+    key: 'lsystem',
+    label: 'L-system',
+    family: 'lsystem',
+    id: 0,
+    // Drawings are scaled into [-1, 1]², like IFS.
     home: { cx: 0, cy: 0, radius: 1.08 },
     juliaHome: null,
   },

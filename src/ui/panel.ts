@@ -4,7 +4,14 @@
 import GUI, { type Controller } from 'lil-gui';
 import type { Bookmark } from '../core/bookmarks';
 import type { PrecisionMode } from '../core/precision';
-import { type AppState, COLORINGS, COLOR_MAPS, NEWTON_COLORINGS, TRAP_SHAPES } from '../core/state';
+import {
+  type AppState,
+  COLORINGS,
+  COLOR_MAPS,
+  LINE_COLORINGS,
+  NEWTON_COLORINGS,
+  TRAP_SHAPES,
+} from '../core/state';
 import { CUSTOM, PALETTES } from '../color/palette';
 import { PaletteEditor } from '../color/paletteEditor';
 import { FORMULAS, formulaInfo } from '../fractals/formulas';
@@ -21,6 +28,8 @@ import {
   probabilities,
   tidy,
 } from '../fractals/ifs/ifsMath';
+import { LSYSTEM_PRESETS, type LSystemError, MAX_DEPTH, lsystemPreset } from '../fractals/lsystem/lsystem';
+import { LSystemEditor } from './lsystemEditor';
 
 /** Panel-only settings that aren't part of the shareable state. */
 export interface UiOptions {
@@ -44,6 +53,8 @@ export interface UiOptions {
   showMaps: boolean;
   /** IFS: the map being edited, counted from 1. */
   ifsMap: number;
+  /** L-system: most lines to draw; deeper drawings stop at the depth that fits. */
+  lsMaxLines: number;
 }
 
 export type ChangeKind =
@@ -62,7 +73,11 @@ export type ChangeKind =
   /** IFS maps or their probabilities changed (needs a new chaos game). */
   | 'ifsMaps'
   /** A different IFS map was picked for editing. */
-  | 'ifsSelect';
+  | 'ifsSelect'
+  /** Anything that changes the L-system's lines (text, angle, depth, limit). */
+  | 'lsystem'
+  /** An L-system preset was loaded. */
+  | 'lsystemPreset';
 
 export interface PanelCallbacks {
   onChange: (kind: ChangeKind) => void;
@@ -109,6 +124,8 @@ export class Panel {
   private ifsRemoveCtrl: Controller;
   /** The selected map's weight, as the panel edits it. */
   private ifsWeight = { p: 1 };
+  private lsFolder: GUI;
+  private lsEditor: LSystemEditor;
   private paletteEditor: PaletteEditor;
   private bookmarkList: HTMLDivElement;
   private onOpen: (b: Bookmark) => void;
@@ -278,6 +295,46 @@ export class Panel {
     ifs.add(state, 'ifsBrightness', 0.1, 3, 0.01).name('Brightness').onChange(params);
     ifs.add(state, 'ifsGamma', 0.5, 5, 0.01).name('Gamma').onChange(params);
 
+    // ---- L-system
+    const ls = (this.lsFolder = gui.addFolder('L-system'));
+    const lsChanged = () => cb.onChange('lsystem');
+    const lsPick = { name: PICK };
+    ls.add(lsPick, 'name', [PICK, ...LSYSTEM_PRESETS.map((p) => p.name)])
+      .name('Load preset')
+      .onChange((name: string) => {
+        const p = lsystemPreset(name);
+        if (!p) return;
+        state.lsAxiom = p.axiom;
+        state.lsRules = p.rules;
+        state.lsAngle = p.angle;
+        state.lsHeading = p.heading;
+        state.lsDepth = p.depth;
+        state.lsDraw = p.draw;
+        state.lsColoring = p.coloring;
+        lsPick.name = PICK;
+        this.lsEditor.refresh(true);
+        this.sync();
+        cb.onChange('lsystemPreset');
+      });
+    this.lsEditor = new LSystemEditor(
+      () => ({ axiom: state.lsAxiom, rules: state.lsRules, draw: state.lsDraw }),
+      (t) => {
+        state.lsAxiom = t.axiom;
+        state.lsRules = t.rules;
+        state.lsDraw = t.draw;
+        lsChanged();
+      },
+    );
+    ls.$children.appendChild(this.lsEditor.element);
+    ls.add(state, 'lsAngle', 0, 180, 0.1).name('Angle (°)').onChange(lsChanged);
+    ls.add(state, 'lsHeading', -180, 180, 0.1).name('Start direction (°)').onChange(lsChanged);
+    ls.add(state, 'lsDepth', 0, MAX_DEPTH, 1).name('Depth').onChange(lsChanged);
+    ls.add(ui, 'lsMaxLines', { '100 thousand': 1e5, '1 million': 1e6, '4 million': 4e6 })
+      .name('Line limit')
+      .onChange(lsChanged);
+    ls.add(state, 'lsWidth', 0.25, 10, 0.05).name('Line width (px)').onChange(params);
+    ls.add(state, 'lsColoring', LINE_COLORINGS).name('Colors').onChange(params);
+
     // ---- Julia
     const julia = (this.juliaFolder = gui.addFolder('Julia'));
     julia.add(state, 'julia').name('Julia set').onChange(() => cb.onChange('julia'));
@@ -417,15 +474,19 @@ export class Panel {
     this.addRootCtrl.enable(s.roots.length < MAX_ROOTS);
     this.removeRootCtrl.enable(s.roots.length > MIN_ROOTS);
 
-    // IFS: no iterations, anti-aliasing or number precision; colors come
-    // from the maps, so no cycle length either.
+    // IFS and L-systems: no iterations, anti-aliasing or number precision;
+    // colors come from the maps or the lines, so no cycle length either.
     const ifs = f.family === 'ifs';
+    const lsystem = f.family === 'lsystem';
+    const pictures = ifs || lsystem;
     this.ifsFolder.show(ifs);
-    this.iterFolder.show(!ifs);
-    for (const c of this.aaCtrls) c.show(!ifs);
-    this.precisionCtrl.show(!ifs);
-    this.cycleCtrl.show(!byRoot && !ifs);
-    this.insideCtrl.name(ifs ? 'Background' : 'Inside color');
+    this.lsFolder.show(lsystem);
+    this.lsEditor.refresh();
+    this.iterFolder.show(!pictures);
+    for (const c of this.aaCtrls) c.show(!pictures);
+    this.precisionCtrl.show(!pictures);
+    this.cycleCtrl.show(!byRoot && !pictures);
+    this.insideCtrl.name(pictures ? 'Background' : 'Inside color');
     if (ifs) {
       this.ifsMapCtrl.max(s.ifsMaps.length);
       this.ifsAddCtrl.enable(s.ifsMaps.length < MAX_MAPS);
@@ -453,6 +514,11 @@ export class Panel {
   /** Show (or clear) a mistake in the typed formula. */
   setFormulaError(err: FormulaError | null): void {
     this.formulaEditor.showError(err);
+  }
+
+  /** Show (or clear) a mistake in the L-system's text. */
+  setLSystemError(err: LSystemError | null): void {
+    this.lsEditor.showError(err);
   }
 
   /** Cheap update for the iteration count, which changes on every zoom. */

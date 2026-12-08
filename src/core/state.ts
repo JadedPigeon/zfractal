@@ -5,6 +5,7 @@ import { type Stop, PALETTES, cloneStops } from '../color/palette';
 import { type FormulaKey, formulaInfo } from '../fractals/formulas';
 import { type Complex, rootsOfUnity } from '../fractals/newton/newtonMath';
 import { IFS_PRESETS, type IfsMap, cloneMaps } from '../fractals/ifs/ifsMath';
+import { LSYSTEM_PRESETS, type LineColoring } from '../fractals/lsystem/lsystem';
 import type { View } from './view';
 
 /** How escaping points get their color. Values are the shader's COLORING define. */
@@ -87,7 +88,28 @@ export interface AppState {
   ifsBrightness: number;
   /** Higher lifts the faint parts. */
   ifsGamma: number;
+
+  // ---- L-system
+  lsAxiom: string;
+  /** One rule per line, e.g. "F = F+F--F+F". */
+  lsRules: string;
+  /** Turn angle, degrees. */
+  lsAngle: number;
+  /** Starting direction, degrees (0 = right, 90 = up). */
+  lsHeading: number;
+  lsDepth: number;
+  /** Letters that draw a line. */
+  lsDraw: string;
+  /** Line width in screen pixels (exports keep the same proportions). */
+  lsWidth: number;
+  lsColoring: LineColoring;
 }
+
+/** How L-system lines get their colors. */
+export const LINE_COLORINGS = { 'Along the path': 'path', 'By branch depth': 'branch' } as const;
+
+/** The L-system shown first. */
+export const DEFAULT_LSYSTEM = LSYSTEM_PRESETS.find((p) => p.name === 'Fractal plant')!;
 
 /** The IFS shown first: the Barnsley fern. */
 export const DEFAULT_IFS = IFS_PRESETS.find((p) => p.name === 'Barnsley fern')!;
@@ -127,6 +149,14 @@ export function defaultState(): AppState {
     ifsColorSpeed: 0.5,
     ifsBrightness: 1,
     ifsGamma: 1.5,
+    lsAxiom: DEFAULT_LSYSTEM.axiom,
+    lsRules: DEFAULT_LSYSTEM.rules,
+    lsAngle: DEFAULT_LSYSTEM.angle,
+    lsHeading: DEFAULT_LSYSTEM.heading,
+    lsDepth: DEFAULT_LSYSTEM.depth,
+    lsDraw: DEFAULT_LSYSTEM.draw,
+    lsWidth: 1.5,
+    lsColoring: DEFAULT_LSYSTEM.coloring,
   };
 }
 

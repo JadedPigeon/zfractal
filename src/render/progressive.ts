@@ -122,6 +122,11 @@ export interface RenderImageOptions {
   cost: CostModel;
   /** GPU time to aim for per band. */
   targetMs?: number;
+  /**
+   * Draw in the biggest bands, skipping cost estimates: for pictures whose
+   * cost doesn't grow with pixels (L-system lines are all drawn per band).
+   */
+  fullBands?: boolean;
   onProgress?: (done: number) => void;
   isCancelled?: () => boolean;
 }
@@ -150,14 +155,14 @@ export async function renderImage(gl: WebGL2RenderingContext, o: RenderImageOpti
   try {
     let y = 0; // rows done, counted from the bottom (GL's origin)
     // Start small to measure before committing to big bands.
-    let rows = Math.min(8, H);
+    let rows = o.fullBands ? bandRows : Math.min(8, H);
     while (y < H) {
       if (o.isCancelled?.()) return null;
       rows = Math.min(rows, H - y, bandRows);
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       // Shift the frame down so the band's rows land at the buffer's bottom.
       const ms = timeGpu(gl, () => o.draw({ x: 0, y: -y, w: W, h: H }, { x: 0, y: 0, w: W, h: rows }));
-      o.cost.update(ms, W * rows * spp);
+      if (!o.fullBands) o.cost.update(ms, W * rows * spp);
       gl.readPixels(0, 0, W, rows, gl.RGBA, gl.UNSIGNED_BYTE, band);
       // GL rows go bottom-up; ImageData rows go top-down.
       for (let r = 0; r < rows; r++) {
@@ -166,7 +171,7 @@ export async function renderImage(gl: WebGL2RenderingContext, o: RenderImageOpti
       }
       y += rows;
       o.onProgress?.(y / H);
-      rows = o.cost.rowsFor(targetMs, W * spp);
+      if (!o.fullBands) rows = o.cost.rowsFor(targetMs, W * spp);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       // Let the page repaint (progress bar) and handle input between bands.
       await new Promise((r) => setTimeout(r, 0));

@@ -6,12 +6,14 @@ import { CUSTOM, decodeStops, encodeStops, hexToRgb, presetStops, rgbToHex } fro
 import { formulaInfo, isFormulaKey } from '../fractals/formulas';
 import { decodeRoots, encodeRoots } from '../fractals/newton/newtonMath';
 import { decodeMaps, encodeMaps } from '../fractals/ifs/ifsMath';
+import { type LineColoring, MAX_DEPTH, MAX_TEXT } from '../fractals/lsystem/lsystem';
 import {
   type AppState,
   COLORINGS,
   COLOR_MAPS,
   type Coloring,
   type ColorMap,
+  LINE_COLORINGS,
   NEWTON_COLORINGS,
   type NewtonColoring,
   TRAP_SHAPES,
@@ -74,6 +76,16 @@ export function encodeState(s: AppState): string {
     if (s.ifsBrightness !== d.ifsBrightness) q.set('ib', String(s.ifsBrightness));
     if (s.ifsGamma !== d.ifsGamma) q.set('ig', String(s.ifsGamma));
   }
+  if (s.formula === 'lsystem') {
+    q.set('la', s.lsAxiom);
+    q.set('lr', s.lsRules);
+    q.set('lan', String(s.lsAngle));
+    q.set('lh', String(s.lsHeading));
+    q.set('ld', String(s.lsDepth));
+    q.set('ldr', s.lsDraw);
+    if (s.lsWidth !== d.lsWidth) q.set('lw', String(s.lsWidth));
+    q.set('lc', s.lsColoring);
+  }
   return q.toString();
 }
 
@@ -86,9 +98,9 @@ export function decodeState(hash: string, base: AppState): AppState {
     const n = Number(raw);
     return Number.isFinite(n) && ok(n) ? n : fallback;
   };
-  const text = (k: string, fallback: string) => {
+  const text = (k: string, fallback: string, max = MAX_FORMULA_LENGTH) => {
     const raw = q.get(k);
-    return raw !== null && raw.trim() !== '' && raw.length <= MAX_FORMULA_LENGTH ? raw : fallback;
+    return raw !== null && raw.trim() !== '' && raw.length <= max ? raw : fallback;
   };
   const f = q.get('f');
   const it = q.get('it');
@@ -153,6 +165,15 @@ export function decodeState(hash: string, base: AppState): AppState {
     ifsColorSpeed: num('ics', base.ifsColorSpeed, (n) => n >= 0 && n <= 1),
     ifsBrightness: num('ib', base.ifsBrightness, (n) => n > 0),
     ifsGamma: num('ig', base.ifsGamma, (n) => n > 0),
+    // Kept as typed; mistakes are reported in the panel.
+    lsAxiom: text('la', base.lsAxiom, MAX_TEXT),
+    lsRules: q.has('lr') && q.get('lr')!.length <= MAX_TEXT ? q.get('lr')! : base.lsRules,
+    lsAngle: num('lan', base.lsAngle),
+    lsHeading: num('lh', base.lsHeading),
+    lsDepth: num('ld', base.lsDepth, (n) => Number.isInteger(n) && n >= 0 && n <= MAX_DEPTH),
+    lsDraw: q.has('ldr') && q.get('ldr')!.length <= 50 ? q.get('ldr')! : base.lsDraw,
+    lsWidth: num('lw', base.lsWidth, (n) => n > 0 && n <= 100),
+    lsColoring: oneOf<LineColoring>(LINE_COLORINGS, q.get('lc')) ?? base.lsColoring,
   };
 }
 

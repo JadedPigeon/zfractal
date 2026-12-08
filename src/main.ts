@@ -29,6 +29,8 @@ import { type ChaosSpec, type ToneSettings, mapColor } from './fractals/ifs/chao
 import { cloneMaps, pickMap, stretch } from './fractals/ifs/ifsMath';
 import { IfsView, renderIfsImage } from './fractals/ifs/ifsView';
 import { MapOverlay } from './fractals/ifs/mapOverlay';
+import { type Drawing, LSystemError, buildDrawing } from './fractals/lsystem/lsystem';
+import { LineRenderer } from './fractals/lsystem/lineRenderer';
 import { atPrecisionLimit, wantsDouble } from './core/precision';
 import { pickDfGuardCached } from './render/df64probe';
 import type { Rect } from './render/gl';
@@ -54,6 +56,7 @@ const gl: WebGL2RenderingContext = maybeGl;
 
 const escapeRenderer = new EscapeRenderer(gl);
 const newtonRenderer = new NewtonRenderer(gl);
+const lineRenderer = new LineRenderer(gl);
 // Find a df64 guard level that survives this GPU's shader compiler (cached
 // after the first visit). Without one, zoom stays in single precision.
 try {
@@ -75,6 +78,7 @@ const ui: UiOptions = {
   showRoots: true,
   showMaps: true,
   ifsMap: 1,
+  lsMaxLines: 1e6,
 };
 
 /** Precision used by the last main render, for the HUD. */
@@ -171,6 +175,41 @@ function ifsTone(): ToneSettings {
   };
 }
 
+const isLsystem = () => formulaInfo(state.formula).family === 'lsystem';
+
+/**
+ * The L-system's lines, rebuilt only when its text, angles, depth or line
+ * limit change. While the text has a mistake, the last good drawing stays.
+ */
+let lsDrawing: Drawing | null = null;
+let lsKey = '';
+let lsBad = false;
+
+function lsystemDrawing(): Drawing | null {
+  const spec = {
+    axiom: state.lsAxiom,
+    rules: state.lsRules,
+    angle: state.lsAngle,
+    heading: state.lsHeading,
+    depth: state.lsDepth,
+    draw: state.lsDraw,
+  };
+  const key = JSON.stringify([spec, ui.lsMaxLines]);
+  if (key === lsKey) return lsDrawing;
+  lsKey = key;
+  try {
+    lsDrawing = buildDrawing(spec, ui.lsMaxLines);
+    lineRenderer.setDrawing(lsDrawing);
+    lsBad = false;
+    panel.setLSystemError(null);
+  } catch (err) {
+    if (!(err instanceof LSystemError)) throw err;
+    lsBad = true;
+    panel.setLSystemError(err);
+  }
+  return lsDrawing;
+}
+
 /** IFS frames come from a worker; each one is shown on the next animation frame. */
 let ifsFrameQueued = false;
 const ifsView = new IfsView(
@@ -212,6 +251,25 @@ function makeScene(o: SceneOptions): Scene {
     ...(o.maxIter && { maxIter: o.maxIter }),
   };
   const spp = o.aa * o.aa;
+  if (isLsystem()) {
+    lsystemDrawing();
+    // Line width is set in screen pixels; other sizes (exports, thumbnails)
+    // keep the same proportions to the picture.
+    const { cssW, cssH } = sizes();
+    const cssUpp = unitsPerPixel(state.view, cssW, cssH);
+    const p = {
+      halfWidth: 0,
+      coloring: state.lsColoring,
+      offset: state.colorOffset,
+      background: state.insideColor,
+    };
+    return {
+      draw: (upp, frame, vp) =>
+        lineRenderer.render({ ...p, halfWidth: (state.lsWidth / 2) * (cssUpp / upp) }, center, upp, frame, palette, vp),
+      spp: 1,
+      double: false,
+    };
+  }
   if (formulaInfo(state.formula).family === 'newton') {
     const p = newtonParams(overrides);
     return { draw: (upp, frame, vp) => newtonRenderer.render(p, center, upp, frame, palette, vp), spp, double: false };
@@ -299,7 +357,8 @@ function startRefinement() {
     return;
   }
   // Nothing to gain if the draft was already full resolution without AA.
-  if (shownScale === 1 && ui.antialias === 1) return;
+  // (L-systems are always drawn sharp: their lines are smoothed as drawn.)
+  if (isLsystem() || (shownScale === 1 && ui.antialias === 1)) return;
   const f = frameSetup(ui.antialias);
   refinement = { ...f, top: f.h };
   schedule();
@@ -432,8 +491,12 @@ function renderDraft() {
     }
   }
   if (!drawn) {
-    const dw = Math.max(1, Math.round(w / draftScaler.scale));
-    const dh = Math.max(1, Math.round(h / draftScaler.scale));
+    // Lines cost about the same at any resolution, so they're always drawn
+    // at full resolution and don't train the draft scaler.
+    const lines = isLsystem();
+    const scale = lines ? 1 : draftScaler.scale;
+    const dw = Math.max(1, Math.round(w / scale));
+    const dh = Math.max(1, Math.round(h / scale));
     const ms = timeGpu(gl, () => {
       if (dw === w && dh === h) {
         scene.draw(upp, { x: 0, y: 0, w, h });
@@ -444,8 +507,10 @@ function renderDraft() {
         draftTarget.present(w, h);
       }
     });
-    draftScaler.update(ms);
-    cost.update(ms, dw * dh);
+    if (!lines) {
+      draftScaler.update(ms);
+      cost.update(ms, dw * dh);
+    }
     shownScale = w / dw;
   }
   // The view (or the whole plane) may have changed under a still cursor.
@@ -525,8 +590,11 @@ function precisionNote(): string {
 
 /** "12.3M" style point counts. */
 function fmtCount(n: number): string {
+  if (!Number.isFinite(n)) return 'astronomically many';
+  if (n >= 1e12) return n.toExponential(1);
   if (n >= 1e9) return `${(n / 1e9).toFixed(1)}G`;
   if (n >= 1e6) return `${(n / 1e6).toFixed(n < 1e8 ? 1 : 0)}M`;
+  if (n < 1e4) return String(Math.round(n));
   return `${Math.round(n / 1e3)}k`;
 }
 
@@ -552,10 +620,34 @@ function ifsHudLines(): string[] {
   return lines;
 }
 
+function lsystemHudLines(): string[] {
+  const v = state.view;
+  const d = lsDrawing;
+  const lines = [
+    d ? `L-system  depth ${d.depth} · ${d.count.toLocaleString('en-US')} lines` : 'L-system',
+    `center  ${v.cx.toFixed(6)}, ${v.cy.toFixed(6)}`,
+    `zoom    ${zoomLevel(v, formulaInfo('lsystem').home).toExponential(2)}x`,
+  ];
+  if (d && d.depth < Math.round(state.lsDepth)) {
+    const asked = Math.round(state.lsDepth);
+    lines.push(
+      d.wanted > ui.lsMaxLines
+        ? `note    depth ${asked} would be ${fmtCount(d.wanted)} lines, over the line limit`
+        : `note    depth ${asked} has too many symbols to work through`,
+    );
+  }
+  if (lsBad) lines.push('note    the text has a mistake; showing the last drawing that worked');
+  return lines;
+}
+
 function updateHud() {
   hud.classList.remove('error');
   if (isIfs()) {
     hud.textContent = ifsHudLines().join('\n');
+    return;
+  }
+  if (isLsystem()) {
+    hud.textContent = lsystemHudLines().join('\n');
     return;
   }
   const v = state.view;
@@ -684,6 +776,8 @@ const panel = new Panel(state, ui, {
     } else if (kind === 'customFormula') {
       // Keep the current picture while the text has a mistake.
       if (!compileCustom()) return;
+    } else if (kind === 'lsystemPreset') {
+      state.view = homeView(state);
     } else if (kind === 'customPreset') {
       state.julia = false;
       parentView = null;
@@ -768,6 +862,7 @@ function renderStill(
     draw: (frame, viewport) => scene.draw(upp, frame, viewport),
     samplesPerPixel: scene.spp,
     cost,
+    fullBands: isLsystem(),
     onProgress,
     isCancelled,
   });

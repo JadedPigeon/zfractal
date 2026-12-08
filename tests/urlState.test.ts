@@ -99,6 +99,43 @@ describe('URL state', () => {
     expect(s.ifsBrightness).toBe(defaultState().ifsBrightness);
   });
 
+  it('round-trips L-system settings, including multi-line rules and text with a mistake', () => {
+    const s: AppState = {
+      ...defaultState(),
+      formula: 'lsystem',
+      view: { cx: -0.3, cy: 0.2, radius: 0.05 },
+      lsAxiom: 'F++F++F',
+      lsRules: 'F = F-F++F-F\nX -> [X];  Y=+-|',
+      lsAngle: 61.5,
+      lsHeading: -12.25,
+      lsDepth: 7,
+      lsDraw: 'FG',
+      lsWidth: 2.75,
+      lsColoring: 'branch',
+    };
+    expect(decodeState(encodeState(s), defaultState())).toEqual(s);
+    // Mistakes travel as typed; the panel points them out.
+    const bad: AppState = { ...s, lsRules: 'F = F]' };
+    expect(decodeState(encodeState(bad), defaultState())).toEqual(bad);
+    const d: AppState = { ...defaultState(), formula: 'lsystem', view: { cx: 0, cy: 0, radius: 1.08 } };
+    expect(decodeState(encodeState(d), defaultState())).toEqual(d);
+  });
+
+  it('ignores bad L-system numbers and starts a bare link at home', () => {
+    const s = decodeState('#f=lsystem&ld=2.5&lw=-1&lc=rainbow&la=', defaultState());
+    expect(s.view).toEqual({ cx: 0, cy: 0, radius: 1.08 });
+    expect(s.lsDepth).toBe(defaultState().lsDepth);
+    expect(s.lsWidth).toBe(defaultState().lsWidth);
+    expect(s.lsColoring).toBe(defaultState().lsColoring);
+    expect(s.lsAxiom).toBe(defaultState().lsAxiom);
+    expect(decodeState('#f=lsystem&ld=99', defaultState()).lsDepth).toBe(defaultState().lsDepth);
+  });
+
+  it('keeps L-system fields out of other links', () => {
+    const hash = encodeState({ ...defaultState(), lsDepth: 3, lsWidth: 4 });
+    expect(hash).not.toMatch(/(^|&)(la|lr|lan|lh|ld|ldr|lw|lc)=/);
+  });
+
   it('keeps IFS fields out of other links', () => {
     const hash = encodeState({ ...defaultState(), ifsAuto: true, ifsGamma: 3 });
     expect(hash).not.toMatch(/(^|&)(im|ia|ics|ib|ig)=/);

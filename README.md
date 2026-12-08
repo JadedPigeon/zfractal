@@ -30,7 +30,15 @@ find as a link, a bookmark or a high-resolution PNG.
   reference square; drag its corners, its diamond corner (turn and resize)
   or its center to reshape the fractal live. Up to 10 maps, with
   probabilities by area or set by hand.
-- Planned: L-systems.
+- **L-systems:** type an axiom and rewriting rules (like `F = F+F--F+F`),
+  set the angle, starting direction and depth, and a turtle draws the
+  result as smooth lines, colored along the path or by branch depth. It
+  redraws as you type; mistakes are pointed out under the box while the last
+  good drawing stays. Presets: Koch snowflake, Heighway dragon, Hilbert,
+  Gosper and Sierpinski arrowhead curves, Lévy C curve, and three plants.
+  A line limit (100 thousand to 4 million) keeps the browser responsive: if
+  a depth would need more lines, the deepest depth that fits is drawn and
+  the corner text says so.
 
 **Deep zoom**
 - Switches automatically from 32-bit floats to double-float ("df64") math
@@ -69,6 +77,15 @@ find as a link, a bookmark or a high-resolution PNG.
 - The GPU only turns hit counts into colors, so changing the palette,
   brightness or gamma is instant and doesn't restart anything.
 - Exports run their own chaos game at the export size.
+
+**L-system rendering**
+- The rewritten string is never built: line counts per depth are worked out
+  by counting, and the turtle walks the rules with a stack. A million lines
+  take a fraction of a second on the CPU, and only when the text, angle or
+  depth changes.
+- The lines go to the GPU once; panning and zooming only redraw them, at full
+  resolution, as anti-aliased quads. Line width is in screen pixels, and
+  exports keep the same proportions at any size.
 
 ## Controls
 
@@ -111,8 +128,9 @@ http://localhost:5173/selftest.html. It compiles and renders every shader
 variant on your own GPU and checks that the render paths agree with each
 other and with reference calculations on the CPU (for example, that Newton
 basins land on the same roots, that df64 math reaches double precision,
-that typed versions of the built-in fractals draw the same pictures, and
-that IFS pictures colored on the GPU match the CPU-colored export).
+that typed versions of the built-in fractals draw the same pictures, that
+IFS pictures colored on the GPU match the CPU-colored export, and that
+L-system lines match a CPU drawing of the same lines).
 The headless browser tests use software rendering, so this page is the one
 that catches graphics-driver quirks.
 
@@ -130,9 +148,10 @@ src/
   fractals/escape/      escape-time shader and renderer (incl. df64 deep zoom)
   fractals/newton/      Newton/Nova shader, renderer, root markers, CPU reference
   fractals/ifs/         maps and presets, chaos game, worker, tone map, map editor
+  fractals/lsystem/     rule parser, turtle, presets, instanced line renderer
   formula/              parser and GLSL generator for typed formulas, presets
   render/               WebGL helpers, df64 math, driver probe, progressive rendering
-  ui/panel.ts           the side panel
+  ui/                   the side panel, formula and L-system text editors
   selftest.ts           the GPU self-test page
 tests/                  unit tests
 e2e/                    headless Firefox tests

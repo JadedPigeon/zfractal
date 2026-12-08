@@ -63,11 +63,11 @@ test('typing a formula shows mistakes and renders valid ones', async ({ page }) 
   const box = page.locator('.formula-row input').first();
 
   await box.fill('z^2 + sni(c)');
-  await expect(page.locator('.formula-error')).toContainText("Unknown function 'sni'");
+  await expect(page.locator('.formula-editor:not(.lsystem-editor) .formula-error')).toContainText("Unknown function 'sni'");
   await expect(hud).toContainText('z ← z^2 + c'); // still the last good formula
 
   await box.fill('z^3 + c^2 - 0.4');
-  await expect(page.locator('.formula-error')).toBeHidden();
+  await expect(page.locator('.formula-editor:not(.lsystem-editor) .formula-error')).toBeHidden();
   await expect(hud).toContainText('z ← z^3 + c^2 - 0.4');
   await expect(hud).not.toHaveClass(/error/);
   await expect.poll(() => decodeURIComponent(page.url())).toContain('fx=z^3+++c^2+-+0.4');
@@ -173,6 +173,49 @@ test('IFS: Export PNG downloads a screen-size PNG', async ({ page }) => {
   const dpr = await page.evaluate(() => window.devicePixelRatio);
   expect(header.getUint32(16)).toBe(Math.round(size.width * dpr));
   expect(header.getUint32(20)).toBe(Math.round(size.height * dpr));
+  await expect(page.locator('#progress')).toBeHidden();
+
+  expect(errors).toEqual([]);
+});
+
+test('L-system: presets, live rule edits with mistakes pointed out, line limit, export', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+
+  await page.goto('/#f=lsystem');
+  const hud = page.locator('#hud');
+  await expect(hud).toContainText('L-system  depth 6 · 6,048 lines');
+
+  await page.locator('.lil-controller:visible', { hasText: 'Load preset' }).locator('select').selectOption('Koch snowflake');
+  await expect(hud).toContainText('depth 5 · 3,072 lines');
+  await expect.poll(() => decodeURIComponent(page.url())).toContain('la=F--F--F');
+
+  // A mistake keeps the last drawing and points at the spot; fixing it redraws.
+  const rules = page.locator('.lsystem-editor textarea');
+  await rules.fill('F = F+F--F+F]');
+  await expect(page.locator('.lsystem-editor .formula-error')).toContainText('This ] has no [ before it');
+  await expect(rules).toHaveClass(/bad/);
+  await expect(hud).toContainText('the text has a mistake');
+  await expect(hud).toContainText('3,072 lines');
+  await rules.fill('F = F+F-F');
+  await expect(page.locator('.lsystem-editor .formula-error')).toBeHidden();
+  await expect(hud).toContainText('depth 5 · 729 lines'); // 3 sides x 3^5
+  await expect.poll(() => new URLSearchParams(new URL(page.url()).hash.slice(1)).get('lr')).toBe('F = F+F-F');
+
+  // Too deep for the line limit: the deepest depth that fits is drawn.
+  await page.goto('/#f=lsystem&la=F&lr=F%3DFF&ld=25');
+  await expect(hud).toContainText('depth 19 · 524,288 lines');
+  await expect(hud).toContainText('depth 25 would be 33.6M lines, over the line limit');
+
+  await page.getByText('Export', { exact: true }).click(); // open the folder
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { timeout: 100_000 }),
+    page.getByRole('button', { name: 'Export PNG' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/^zfractal-lsystem-\d{8}-\d{6}\.png$/);
   await expect(page.locator('#progress')).toBeHidden();
 
   expect(errors).toEqual([]);

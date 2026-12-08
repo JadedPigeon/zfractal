@@ -3,8 +3,24 @@
 // agree. Results show on the page and are published on window.__selftest
 // for the Playwright test in e2e/.
 
-import { type Stop, createPaletteTexture, paletteTextureData, presetStops, samplePalette } from './color/palette';
-import { Accumulator, type ChaosSpec, type ToneSettings, toneMap, whitePoint } from './fractals/ifs/chaos';
+import {
+  type Stop,
+  createPaletteTexture,
+  hexToRgb,
+  paletteTextureData,
+  presetStops,
+  samplePalette,
+} from './color/palette';
+import {
+  Accumulator,
+  type ChaosSpec,
+  type ToneSettings,
+  samplePaletteData,
+  toneMap,
+  whitePoint,
+} from './fractals/ifs/chaos';
+import { type Drawing, FLOATS_PER_LINE, buildDrawing, lsystemPreset } from './fractals/lsystem/lsystem';
+import { type LineParams, LineRenderer, PALETTE_SPAN } from './fractals/lsystem/lineRenderer';
 import { ifsPreset } from './fractals/ifs/ifsMath';
 import { IfsToneMapper, IfsView, type PixelView, newWorker } from './fractals/ifs/ifsView';
 import type { JobRequest, WorkerMessage } from './fractals/ifs/job';
@@ -484,6 +500,133 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
   }
 
   await runIfs(gl, base.stops, palette, read, checkGl);
+  await runLsystem(gl, base.stops, palette, read, checkGl);
+}
+
+// ---------------------------------------------------------------- L-systems
+
+/**
+ * CPU version of lines.vert/frag: each line is a rectangle around it (square
+ * caps), alpha-blended in order over the background. Rows bottom-up.
+ */
+function cpuLines(
+  d: Drawing,
+  p: LineParams,
+  center: [number, number],
+  upp: number,
+  w: number,
+  h: number,
+  paletteData: Uint8Array,
+): Float64Array {
+  const bg = hexToRgb(p.background);
+  const img = new Float64Array(w * h * 3);
+  for (let i = 0; i < w * h; i++) img.set(bg, 3 * i);
+  const core = Math.max(p.halfWidth, 0.5);
+  const outer = core + 0.5;
+  const fade = Math.min(1, 2 * p.halfWidth);
+  for (let k = 0; k < d.count; k++) {
+    const o = FLOATS_PER_LINE * k;
+    // Ends in pixels from the frame's middle.
+    const [x0, y0] = [(d.lines[o] - center[0]) / upp, (d.lines[o + 1] - center[1]) / upp];
+    const [x1, y1] = [(d.lines[o + 2] - center[0]) / upp, (d.lines[o + 3] - center[1]) / upp];
+    const len = Math.hypot(x1 - x0, y1 - y0);
+    const [dx, dy] = len > 0 ? [(x1 - x0) / len, (y1 - y0) / len] : [1, 0];
+    const t = PALETTE_SPAN * d.lines[o + (p.coloring === 'path' ? 4 : 5)] + p.offset;
+    const color = samplePaletteData(paletteData, t);
+    const r = outer + core;
+    const xs = [Math.floor(Math.min(x0, x1) - r + w / 2), Math.ceil(Math.max(x0, x1) + r + w / 2)];
+    const ys = [Math.floor(Math.min(y0, y1) - r + h / 2), Math.ceil(Math.max(y0, y1) + r + h / 2)];
+    for (let py = Math.max(0, ys[0]); py < Math.min(h, ys[1]); py++) {
+      for (let px = Math.max(0, xs[0]); px < Math.min(w, xs[1]); px++) {
+        const qx = px + 0.5 - w / 2 - x0;
+        const qy = py + 0.5 - h / 2 - y0;
+        const along = qx * dx + qy * dy;
+        const across = Math.abs(-qx * dy + qy * dx);
+        if (along < -core || along > len + core || across > outer) continue;
+        const a = Math.min(1, Math.max(0, core + 0.5 - across)) * fade;
+        const i = 3 * (py * w + px);
+        for (let c = 0; c < 3; c++) img[i + c] = img[i + c] * (1 - a) + color[c] * a;
+      }
+    }
+  }
+  return img;
+}
+
+async function runLsystem(
+  gl: WebGL2RenderingContext,
+  stops: Stop[],
+  palette: WebGLTexture,
+  read: () => Uint8Array,
+  checkGl: () => void,
+) {
+  const paletteData = paletteTextureData(stops);
+  const lines = new LineRenderer(gl);
+  const frame = { x: 0, y: 0, w: W, h: H };
+  const homeUpp = 2.16 / H;
+
+  const cases: [string, string, number, LineParams, [number, number], number][] = [
+    ['Koch snowflake, colored along the path', 'Koch snowflake', 3,
+      { halfWidth: 0.75, coloring: 'path', offset: 0.25, background: '#140a28' }, [0, 0], homeUpp],
+    ['fractal plant, thin lines colored by branch', 'Fractal plant', 4,
+      { halfWidth: 0.3, coloring: 'branch', offset: 0, background: '#000000' }, [0, 0], homeUpp],
+    ['Hilbert curve, wide lines, zoomed and panned', 'Hilbert curve', 3,
+      { halfWidth: 2, coloring: 'path', offset: 0.6, background: '#203040' }, [0.3, -0.2], homeUpp / 4],
+  ];
+  for (const [name, preset, depth, p, center, upp] of cases) {
+    await test(`L-system lines on the GPU match the CPU version: ${name}`, () => {
+      const d = buildDrawing({ ...lsystemPreset(preset)!, depth }, 1e6);
+      lines.setDrawing(d);
+      lines.render(p, center, upp, frame, palette);
+      checkGl();
+      const gpu = read();
+      const cpu = cpuLines(d, p, center, upp, W, H, paletteData);
+      // Rounding (8-bit blending at joints) and pixels right on an edge may differ a little.
+      let off = 0;
+      let lit = 0;
+      const bg = hexToRgb(p.background);
+      for (let i = 0; i < W * H; i++) {
+        const diff = Math.max(...[0, 1, 2].map((c) => Math.abs(gpu[4 * i + c] - cpu[3 * i + c])));
+        if (diff > 4) off++;
+        if ([0, 1, 2].some((c) => Math.abs(cpu[3 * i + c] - bg[c]) > 4)) lit++;
+      }
+      if (lit < 0.03 * W * H) fail(`reference picture is nearly empty (${lit} pixels)`);
+      if (off > 0.02 * lit) fail(`${off} of ${lit} drawn pixels differ by more than 4`);
+      return `${d.count} lines; ${off} of ${lit} drawn pixels differ by more than 4`;
+    });
+  }
+
+  await test('L-system export bands (shifted frames) match one full draw', () => {
+    const d = buildDrawing(lsystemPreset('Heighway dragon')!, 1e6);
+    const p: LineParams = { halfWidth: 1, coloring: 'path', offset: 0.1, background: '#101010' };
+    lines.setDrawing(d);
+    lines.render(p, [0, 0], homeUpp, frame, palette);
+    const whole = read();
+    // Like renderImage: each band's rows land at the bottom of the target.
+    let worst = 0;
+    const BAND = 20;
+    for (let y = 0; y < H; y += BAND) {
+      const rows = Math.min(BAND, H - y);
+      lines.render(p, [0, 0], homeUpp, { x: 0, y: -y, w: W, h: H }, palette, { x: 0, y: 0, w: W, h: rows });
+      const band = read();
+      for (let i = 0; i < W * rows * 4; i++) worst = Math.max(worst, Math.abs(band[i] - whole[y * W * 4 + i]));
+    }
+    checkGl();
+    if (worst > 1) fail(`bands differ from the full picture by up to ${worst}`);
+    return `max difference ${worst}`;
+  });
+
+  await test('L-system: a million lines build and draw', () => {
+    const t0 = performance.now();
+    const d = buildDrawing({ ...lsystemPreset('Koch snowflake')!, depth: 30 }, 1e6);
+    const t1 = performance.now();
+    lines.setDrawing(d);
+    lines.render({ halfWidth: 0.75, coloring: 'path', offset: 0, background: '#000000' }, [0, 0], homeUpp, frame, palette);
+    read();
+    checkGl();
+    const t2 = performance.now();
+    if (d.count < 500_000 || d.count > 1e6) fail(`drew ${d.count} lines`);
+    return `${d.count.toLocaleString('en-US')} lines (depth ${d.depth}): built in ${(t1 - t0).toFixed(0)} ms, drawn in ${(t2 - t1).toFixed(0)} ms`;
+  });
 }
 
 // ---------------------------------------------------------------- IFS
