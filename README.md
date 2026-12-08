@@ -7,6 +7,11 @@ Zoom deep into the Mandelbrot set, open the Julia set behind any point, drag
 the roots of a Newton fractal around, restyle everything, and save what you
 find as a link, a bookmark or a high-resolution PNG.
 
+**Try it:** <https://jadedpigeon.github.io/zfractal/> (needs a browser with
+WebGL2). The GPU self-test is there too, at
+[selftest.html](https://jadedpigeon.github.io/zfractal/selftest.html): it
+checks every shader on your own graphics card.
+
 ## What it does
 
 **Fractals**
@@ -116,6 +121,11 @@ npm install
 npm run dev       # then open http://localhost:5173
 npm run build     # type check + production build in dist/
 ```
+
+Every push to `main` deploys to GitHub Pages
+([.github/workflows/pages.yml](.github/workflows/pages.yml)). That uses
+`npm run build:pages`, the same build served under `/zfractal/`; try it
+locally with `npm run preview:pages`.
 
 ## Tests
 
