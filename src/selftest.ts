@@ -6,6 +6,10 @@
 import { createPaletteTexture } from './color/palette';
 import { COLORINGS, type Coloring, defaultState } from './core/state';
 import { unitsPerPixel } from './core/view';
+import { split64 } from './render/df64';
+import df64TestSrc from './render/df64test.frag.glsl?raw';
+import { FULLSCREEN_VS, createProgram, drawFullscreen, uniformGetter } from './render/gl';
+import { resolveIncludes } from './render/shaderIncludes';
 import { type EscapeParams, EscapeRenderer } from './fractals/escape/escapeRenderer';
 import { FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
 
@@ -211,11 +215,128 @@ async function run(gl: WebGL2RenderingContext) {
   });
 }
 
+// ---------------------------------------------------------------- df64 precision
+
+/** Same tolerance as tests/df64.test.ts: ~2^-44, far tighter than float32's ~6e-8. */
+const DF_TOL = 6e-14;
+const SIDE = 8; // 8x8 = 64 cases per pass
+
+function rng(seed: number) {
+  return () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 2 ** 32;
+  };
+}
+
+async function runPrecision(gl: WebGL2RenderingContext) {
+  if (!gl.getExtension('EXT_color_buffer_float')) {
+    await test('df64 precision', () => ({ skip: 'no float render targets to read results from' }));
+    return;
+  }
+  const prog = createProgram(gl, FULLSCREEN_VS, resolveIncludes(df64TestSrc));
+  const u = uniformGetter(gl, prog);
+  const vao = gl.createVertexArray();
+
+  const makeTex = (data: Float32Array | null) => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, SIDE, SIDE, 0, gl.RGBA, gl.FLOAT, data);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    return t;
+  };
+  const outTex = makeTex(null);
+  const fbo = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, outTex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  /** Run one pass over 64 inputs (4 floats each); returns 64 x 4 output floats. */
+  const runPass = (mode: number, inputs: number[][]) => {
+    const inTex = makeTex(new Float32Array(inputs.flat()));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, SIDE, SIDE);
+    gl.useProgram(prog);
+    gl.uniform1f(u('u_one'), 1);
+    gl.uniform1i(u('u_mode'), mode);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, inTex);
+    gl.uniform1i(u('u_in'), 0);
+    drawFullscreen(gl, vao);
+    const out = new Float32Array(SIDE * SIDE * 4);
+    gl.readPixels(0, 0, SIDE, SIDE, gl.RGBA, gl.FLOAT, out);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.deleteTexture(inTex);
+    const e = gl.getError();
+    if (e !== gl.NO_ERROR) fail(`WebGL error 0x${e.toString(16)}`);
+    return Array.from({ length: SIDE * SIDE }, (_, i) => [...out.slice(i * 4, i * 4 + 4)]);
+  };
+
+  const r = rng(12345);
+  const pairs: [number, number][] = Array.from({ length: SIDE * SIDE }, () => [
+    (r() * 4 - 2) * 10 ** Math.floor(r() * 6 - 3),
+    (r() * 4 - 2) * 10 ** Math.floor(r() * 6 - 3),
+  ]);
+  const packed = pairs.map(([a, b]) => [...split64(a), ...split64(b)]);
+  const num = (hi: number, lo: number) => hi + lo;
+  const describe = (worst: number) =>
+    `worst error ${worst.toExponential(1)} (needs < ${DF_TOL.toExponential(0)}; float32 alone ≈ 6e-8)`;
+
+  await test('df64 precision: add and multiply', () => {
+    const out = runPass(0, packed);
+    let worst = 0;
+    pairs.forEach(([a, b], i) => {
+      const [sh, sl, ph, pl] = out[i];
+      const scale = Math.max(Math.abs(a), Math.abs(b));
+      worst = Math.max(worst, Math.abs(num(sh, sl) - (a + b)) / scale);
+      worst = Math.max(worst, Math.abs(num(ph, pl) - a * b) / Math.abs(a * b));
+    });
+    if (!(worst < DF_TOL)) fail(describe(worst));
+    return describe(worst);
+  });
+
+  await test('df64 precision: subtract and square', () => {
+    const out = runPass(1, packed);
+    let worst = 0;
+    pairs.forEach(([a, b], i) => {
+      const [dh, dl, qh, ql] = out[i];
+      const scale = Math.max(Math.abs(a), Math.abs(b));
+      worst = Math.max(worst, Math.abs(num(dh, dl) - (a - b)) / scale);
+      worst = Math.max(worst, Math.abs(num(qh, ql) - a * a) / (a * a));
+    });
+    if (!(worst < DF_TOL)) fail(describe(worst));
+    return describe(worst);
+  });
+
+  await test('df64 precision: deep-zoom Mandelbrot orbits (points 1e-12 apart)', () => {
+    const cx = -0.7436438870371587;
+    const cy = 0.131825904205312;
+    const cs = Array.from({ length: SIDE * SIDE }, (_, i) => [cx + (i % SIDE) * 1e-12, cy + Math.floor(i / SIDE) * 1e-12]);
+    const out = runPass(
+      2,
+      cs.map(([x, y]) => [...split64(x), ...split64(y)] as number[]),
+    );
+    let worst = 0;
+    cs.forEach(([x0, y0], i) => {
+      let x = 0;
+      let y = 0;
+      for (let k = 0; k < 50; k++) [x, y] = [x * x - y * y + x0, 2 * x * y + y0];
+      const [xh, xl, yh, yl] = out[i];
+      worst = Math.max(worst, Math.hypot(num(xh, xl) - x, num(yh, yl) - y));
+    });
+    const msg = `worst distance from the exact orbit ${worst.toExponential(1)} (needs < 1e-9)`;
+    if (!(worst < 1e-9)) fail(msg);
+    return msg;
+  });
+}
+
 if (!maybeGl) {
   record('WebGL2 available', 'fail', 'this browser has no WebGL2', 0);
   finish();
 } else {
-  run(maybeGl)
+  const gl = maybeGl;
+  runPrecision(gl)
+    .then(() => run(gl))
     .catch((err) => record('self-test crashed', 'fail', String(err), 0))
     .finally(finish);
 }

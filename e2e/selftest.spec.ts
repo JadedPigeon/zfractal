@@ -16,7 +16,7 @@ test('GPU self-test page passes', async ({ page }) => {
 
   console.log(report.env);
   console.log(`passed ${report.passed}, failed ${report.failed}, skipped ${report.skipped}`);
-  for (const r of report.results.filter((x) => x.status !== 'pass')) {
+  for (const r of report.results.filter((x) => x.status !== 'pass' || x.name.startsWith('df64'))) {
     console.log(`${r.status.toUpperCase()}  ${r.name}: ${r.detail}`);
   }
 
