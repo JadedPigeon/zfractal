@@ -1,6 +1,6 @@
 # zfractal
 
-![Four pictures made with zfractal: a zoom into the Mandelbrot set, a deeper zoom around a tiny copy of it, the Barnsley fern (IFS) and an L-system plant](docs/banner-4.png)
+![Four pictures made with zfractal: a zoom into the Mandelbrot set, a deeper zoom around a tiny copy of it, a Nova fractal and an L-system plant](docs/banner-5.png)
 
 A browser playground for exploring fractals, rendered on the GPU with WebGL2.
 Zoom deep into the Mandelbrot set, open the Julia set behind any point, drag
