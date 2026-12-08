@@ -1,0 +1,217 @@
+// Self-test page (selftest.html): compiles and renders every shader variant
+// on this machine's real GPU and checks that the different render paths
+// agree. Results show on the page and are published on window.__selftest
+// for the Playwright test in e2e/.
+
+import { createPaletteTexture } from './color/palette';
+import { COLORINGS, type Coloring, defaultState } from './core/state';
+import { unitsPerPixel } from './core/view';
+import { type EscapeParams, EscapeRenderer } from './fractals/escape/escapeRenderer';
+import { FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
+
+type Status = 'pass' | 'fail' | 'skip';
+
+export interface TestResult {
+  name: string;
+  status: Status;
+  detail: string;
+  ms: number;
+}
+
+export interface SelfTestReport {
+  done: boolean;
+  results: TestResult[];
+  passed: number;
+  failed: number;
+  skipped: number;
+  env: string;
+}
+
+declare global {
+  interface Window {
+    __selftest?: SelfTestReport;
+  }
+}
+
+const W = 96;
+const H = 64;
+const MIN_DISTINCT_COLORS = 4;
+/** Max per-channel difference allowed between the recolor path and a direct render. */
+const RECOLOR_TOLERANCE = 2;
+
+const canvas = document.querySelector<HTMLCanvasElement>('#gl')!;
+const table = document.querySelector<HTMLTableElement>('#results')!;
+const summary = document.querySelector<HTMLDivElement>('#summary')!;
+const envEl = document.querySelector<HTMLDivElement>('#env')!;
+
+const report: SelfTestReport = { done: false, results: [], passed: 0, failed: 0, skipped: 0, env: '' };
+window.__selftest = report;
+
+canvas.width = W;
+canvas.height = H;
+const maybeGl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+
+function record(name: string, status: Status, detail: string, ms: number) {
+  report.results.push({ name, status, detail, ms });
+  if (status === 'pass') report.passed++;
+  else if (status === 'fail') report.failed++;
+  else report.skipped++;
+  const row = table.insertRow();
+  row.className = status;
+  row.insertCell().textContent = status.toUpperCase();
+  row.insertCell().textContent = name;
+  row.insertCell().textContent = `${ms.toFixed(0)} ms`;
+  row.insertCell().textContent = detail;
+}
+
+function finish() {
+  report.done = true;
+  summary.className = report.failed ? 'fail' : 'pass';
+  summary.textContent =
+    `${report.failed ? 'FAILED' : 'All good'}: ${report.passed} passed, ` +
+    `${report.failed} failed, ${report.skipped} skipped`;
+}
+
+/** Run `fn`, timing it and turning exceptions into failures. */
+async function test(name: string, fn: () => string | { skip: string }) {
+  const t0 = performance.now();
+  try {
+    const out = fn();
+    const ms = performance.now() - t0;
+    if (typeof out === 'string') record(name, 'pass', out, ms);
+    else record(name, 'skip', out.skip, ms);
+  } catch (err) {
+    record(name, 'fail', err instanceof Error ? err.message : String(err), performance.now() - t0);
+  }
+  // Let the page repaint between tests.
+  await new Promise((r) => setTimeout(r, 0));
+}
+
+function fail(msg: string): never {
+  throw new Error(msg);
+}
+
+async function run(gl: WebGL2RenderingContext) {
+  const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+  const gpu = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  report.env = `${navigator.userAgent}\nGPU: ${gpu}`;
+  envEl.textContent = report.env;
+
+  const renderer = new EscapeRenderer(gl);
+  const base = defaultState();
+  const palette = createPaletteTexture(gl, base.stops);
+
+  const read = () => {
+    const px = new Uint8Array(W * H * 4);
+    gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    return px;
+  };
+  const checkGl = () => {
+    const e = gl.getError();
+    if (e !== gl.NO_ERROR) fail(`WebGL error 0x${e.toString(16)}`);
+  };
+  const distinctColors = (px: Uint8Array) => {
+    const set = new Set<number>();
+    for (let i = 0; i < px.length; i += 4) set.add((px[i] << 16) | (px[i + 1] << 8) | px[i + 2]);
+    return set.size;
+  };
+
+  const setup = (formula: FormulaKey, julia: boolean, coloring: Coloring, aa = 1) => {
+    const view = julia ? JULIA_HOME : formulaInfo(formula).home;
+    const params: EscapeParams = {
+      formula,
+      julia,
+      c: [base.cRe, base.cIm],
+      power: 3,
+      maxIter: 200,
+      aa,
+      coloring,
+      colorMap: 'linear',
+      colorScale: 1 / 16,
+      colorOffset: 0.37,
+      insideColor: '#000000',
+      edgeWidth: 2,
+      trapShape: 'cross',
+      trap: [0, 0],
+      trapSize: 0.5,
+      stripeDensity: 5,
+    };
+    return { params, center: [view.cx, view.cy] as [number, number], upp: unitsPerPixel(view, W, H) };
+  };
+
+  for (const f of FORMULAS) {
+    for (const julia of [false, true]) {
+      for (const coloring of Object.values(COLORINGS)) {
+        const label = `${f.key} ${julia ? 'julia' : 'plane'} ${coloring}`;
+        const { params, center, upp } = setup(f.key, julia, coloring);
+
+        let direct: Uint8Array | null = null;
+        await test(`render: ${label}`, () => {
+          renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+          checkGl();
+          direct = read();
+          const n = distinctColors(direct);
+          if (n < MIN_DISTINCT_COLORS) fail(`image looks blank (${n} distinct colors)`);
+          return `${n} distinct colors`;
+        });
+
+        await test(`recolor matches render: ${label}`, () => {
+          if (!direct) return { skip: 'direct render failed' };
+          if (!renderer.canRecolor) return { skip: 'no float render targets (animation falls back to full redraws)' };
+          renderer.renderValues(params, center, upp, W, H);
+          renderer.recolor(params.insideColor, params.colorOffset, palette, W, H);
+          checkGl();
+          const px = read();
+          let maxDiff = 0;
+          let worst = 0;
+          for (let i = 0; i < px.length; i++) {
+            if (i % 4 === 3) continue;
+            const d = Math.abs(px[i] - direct[i]);
+            if (d > maxDiff) [maxDiff, worst] = [d, i >> 2];
+          }
+          if (maxDiff > RECOLOR_TOLERANCE)
+            fail(`differs by ${maxDiff} at pixel (${worst % W}, ${Math.floor(worst / W)})`);
+          return `max difference ${maxDiff}`;
+        });
+      }
+    }
+  }
+
+  await test('anti-aliasing 3x3 renders', () => {
+    const { params, center, upp } = setup('mandelbrot', false, 'smooth', 3);
+    renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+    checkGl();
+    const n = distinctColors(read());
+    if (n < MIN_DISTINCT_COLORS) fail(`image looks blank (${n} distinct colors)`);
+    return `${n} distinct colors`;
+  });
+
+  await test('sub-rectangle render (Julia preview) matches full render', () => {
+    // Render the same 32x32 picture at the origin and offset inside the canvas.
+    const { params, center } = setup('mandelbrot', true, 'smooth');
+    const s = 32;
+    const upp = (2 * JULIA_HOME.radius) / s;
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    renderer.render(params, center, upp, { x: 0, y: 0, w: s, h: s }, palette);
+    renderer.render(params, center, upp, { x: W - s, y: H - s, w: s, h: s }, palette);
+    checkGl();
+    const a = new Uint8Array(s * s * 4);
+    const b = new Uint8Array(s * s * 4);
+    gl.readPixels(0, 0, s, s, gl.RGBA, gl.UNSIGNED_BYTE, a);
+    gl.readPixels(W - s, H - s, s, s, gl.RGBA, gl.UNSIGNED_BYTE, b);
+    let maxDiff = 0;
+    for (let i = 0; i < a.length; i++) maxDiff = Math.max(maxDiff, Math.abs(a[i] - b[i]));
+    if (maxDiff > RECOLOR_TOLERANCE) fail(`offset copy differs by ${maxDiff}`);
+    return `max difference ${maxDiff}`;
+  });
+}
+
+if (!maybeGl) {
+  record('WebGL2 available', 'fail', 'this browser has no WebGL2', 0);
+  finish();
+} else {
+  run(maybeGl)
+    .catch((err) => record('self-test crashed', 'fail', String(err), 0))
+    .finally(finish);
+}
