@@ -14,6 +14,7 @@ import {
 import { JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
 import { atPrecisionLimit, wantsDouble } from './core/precision';
 import { pickDfGuardCached } from './render/df64probe';
+import { CostModel, DraftScaler, DraftTarget, downloadPng, renderImage, timeGpu } from './render/progressive';
 import { Panel, type UiOptions } from './ui/panel';
 
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
@@ -21,12 +22,17 @@ const hud = document.querySelector<HTMLDivElement>('#hud')!;
 const previewFrame = document.querySelector<HTMLDivElement>('#julia-preview')!;
 const previewLabel = previewFrame.querySelector<HTMLDivElement>('.label')!;
 const toastEl = document.querySelector<HTMLDivElement>('#toast')!;
+const progressEl = document.querySelector<HTMLDivElement>('#progress')!;
+const progressText = progressEl.querySelector<HTMLDivElement>('.text')!;
+const progressBar = progressEl.querySelector<HTMLDivElement>('.bar > div')!;
+const progressCancel = progressEl.querySelector<HTMLButtonElement>('button')!;
 
-const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
-if (!gl) {
+const maybeGl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true });
+if (!maybeGl) {
   hud.textContent = 'WebGL2 is not available in this browser.';
   throw new Error('WebGL2 unavailable');
 }
+const gl: WebGL2RenderingContext = maybeGl;
 
 const renderer = new EscapeRenderer(gl);
 // Find a df64 guard level that survives this GPU's shader compiler (cached
@@ -45,6 +51,8 @@ const ui: UiOptions = {
   animateSpeed: 0.1,
   animateFps: 30,
   precision: 'auto',
+  exportSize: 'screen',
+  exportAA: 3,
 };
 
 /** Precision used by the last main render, for the HUD. */
@@ -86,13 +94,39 @@ let pinnedC: [number, number] | null = null;
 
 // ---------------------------------------------------------------- rendering
 
+// While things change, the main view is drawn as a quick draft: one sample
+// per pixel, at reduced resolution if full resolution is too slow (deep
+// zooms). Once things settle it sharpens to full quality in horizontal
+// bands, one per animation frame, so the page stays responsive and no single
+// GPU job runs long enough for Windows to reset the driver.
+
 let fullQueued = false;
 let recolorQueued = false;
 let previewQueued = false;
-/** True while things are changing: render 1 sample per pixel for speed. */
-let draft = true;
 let refineTimer = 0;
+/** Wait this long after the last change before sharpening. */
 const REFINE_DELAY_MS = 150;
+/** GPU time to aim for per sharpening band. */
+const REFINE_BAND_MS = 40;
+
+const draftScaler = new DraftScaler(25);
+const draftTarget = new DraftTarget(gl);
+/** GPU cost per sample, learned from recent renders. */
+const cost = new CostModel();
+/** Resolution divisor of the draft on screen (1 = full resolution). */
+let shownScale = 1;
+
+/** A full-quality redraw in progress, band by band from the top. */
+interface Refinement {
+  params: EscapeParams;
+  center: [number, number];
+  upp: number;
+  w: number;
+  h: number;
+  /** Rows still to draw, counted from the bottom (GL's origin). */
+  top: number;
+}
+let refinement: Refinement | null = null;
 
 /**
  * While colors animate (and the GPU allows it), the fractal is computed once
@@ -100,20 +134,22 @@ const REFINE_DELAY_MS = 150;
  */
 const recoloring = () => ui.animateColors && renderer.canRecolor;
 
-/** Redraw now at draft quality, then once more at full quality when things settle. */
+/** Redraw now as a draft, then sharpen once things settle. */
 function requestRender() {
   fullQueued = true;
-  draft = true;
+  refinement = null;
   schedule();
   clearTimeout(refineTimer);
-  // Animation frames are always draft quality, so there's nothing to refine.
-  if (ui.antialias > 1 && !ui.animateColors) {
-    refineTimer = window.setTimeout(() => {
-      draft = false;
-      fullQueued = true;
-      schedule();
-    }, REFINE_DELAY_MS);
-  }
+  // Animation frames stay drafts; they sharpen once the animation stops.
+  if (!ui.animateColors) refineTimer = window.setTimeout(startRefinement, REFINE_DELAY_MS);
+}
+
+function startRefinement() {
+  // Nothing to gain if the draft was already full resolution without AA.
+  if (shownScale === 1 && ui.antialias === 1) return;
+  const f = frameSetup(ui.antialias);
+  refinement = { ...f, top: f.h };
+  schedule();
 }
 
 function requestPreview() {
@@ -134,21 +170,27 @@ function schedule() {
   requestAnimationFrame(() => {
     frameRequested = false;
     try {
+      let previewDue = previewQueued;
+      previewQueued = false;
       if (fullQueued) {
-        fullQueued = recolorQueued = previewQueued = false;
-        renderMain(draft ? 1 : ui.antialias);
-        renderPreview();
+        fullQueued = recolorQueued = false;
+        renderDraft();
+        previewDue = true;
         scheduleUrlUpdate();
       } else if (recolorQueued) {
-        recolorQueued = previewQueued = false;
+        recolorQueued = false;
         if (recoloring()) renderer.recolor(state.insideColor, state.colorOffset, palette, canvas.width, canvas.height);
-        else renderMain(1);
-        renderPreview();
-      } else if (previewQueued) {
-        previewQueued = false;
-        renderPreview();
+        else renderDraft();
+        previewDue = true;
+      } else if (refinement) {
+        refineStep();
+        // The band may have painted over the preview's corner.
+        previewDue = true;
       }
+      if (previewDue) renderPreview();
+      if (refinement) schedule();
     } catch (err) {
+      refinement = null;
       showError(err);
     }
   });
@@ -165,7 +207,8 @@ function currentZoom() {
   return zoomLevel(state.view);
 }
 
-function renderMain(aa: number) {
+/** Size the canvas, update auto iterations, and work out the main view's shader inputs. */
+function frameSetup(aa: number) {
   const { cssW, cssH, devW, devH } = sizes();
   if (canvas.width !== devW || canvas.height !== devH) {
     canvas.width = devW;
@@ -180,20 +223,60 @@ function renderMain(aa: number) {
   const params = escapeParams({ aa, double: wantsDouble(ui.precision, center[0], center[1], upp) });
   const double = renderer.usesDouble(params);
   lastPrecision = { double, atLimit: atPrecisionLimit(double, center[0], center[1], upp) };
+  return { params, center, upp, w: devW, h: devH };
+}
+
+function renderDraft() {
+  const { params, center, upp, w, h } = frameSetup(1);
   let drawn = false;
   if (recoloring()) {
     try {
-      renderer.renderValues(params, center, upp, devW, devH);
-      renderer.recolor(state.insideColor, state.colorOffset, palette, devW, devH);
+      renderer.renderValues(params, center, upp, w, h);
+      renderer.recolor(state.insideColor, state.colorOffset, palette, w, h);
+      shownScale = 1;
       drawn = true;
     } catch (err) {
       // No float render targets after all: fall back to full redraws.
       console.warn('Recoloring unavailable, animating with full redraws:', err);
     }
   }
-  if (!drawn) renderer.render(params, center, upp, { x: 0, y: 0, w: devW, h: devH }, palette);
+  if (!drawn) {
+    const dw = Math.max(1, Math.round(w / draftScaler.scale));
+    const dh = Math.max(1, Math.round(h / draftScaler.scale));
+    const ms = timeGpu(gl, () => {
+      if (dw === w && dh === h) {
+        renderer.render(params, center, upp, { x: 0, y: 0, w, h }, palette);
+      } else {
+        // The same picture in fewer, bigger pixels, stretched to fit.
+        draftTarget.bind(dw, dh);
+        renderer.render(params, center, upp * (w / dw), { x: 0, y: 0, w: dw, h: dh }, palette);
+        draftTarget.present(w, h);
+      }
+    });
+    draftScaler.update(ms);
+    cost.update(ms, dw * dh);
+    shownScale = w / dw;
+  }
   // The view (or the whole plane) may have changed under a still cursor.
-  if (hoverPx) hoverC = pixelToComplex(state.view, hoverPx[0], hoverPx[1], cssW, cssH);
+  if (hoverPx) hoverC = pixelToComplex(state.view, hoverPx[0], hoverPx[1], canvas.clientWidth, canvas.clientHeight);
+  updateHud();
+}
+
+/** Draw the next band of the full-quality picture, sized to REFINE_BAND_MS. */
+function refineStep() {
+  const r = refinement!;
+  const samplesPerRow = r.w * r.params.aa * r.params.aa;
+  const rows = Math.min(r.top, cost.rowsFor(REFINE_BAND_MS, samplesPerRow));
+  const y = r.top - rows;
+  const ms = timeGpu(gl, () =>
+    renderer.render(r.params, r.center, r.upp, { x: 0, y: 0, w: r.w, h: r.h }, palette, { x: 0, y, w: r.w, h: rows }),
+  );
+  cost.update(ms, rows * samplesPerRow);
+  r.top = y;
+  if (r.top <= 0) {
+    refinement = null;
+    shownScale = 1;
+  }
   updateHud();
 }
 
@@ -263,6 +346,11 @@ function updateHud() {
     const [x, y] = pixelToComplex(v, hoverPx[0], hoverPx[1], canvas.clientWidth, canvas.clientHeight);
     lines.push(`cursor  ${x.toPrecision(10)} ${sign(y)}${Math.abs(y).toPrecision(10)}i`);
   }
+  if (refinement) {
+    lines.push(`render  sharpening ${Math.floor(100 * (1 - refinement.top / refinement.h))}%`);
+  } else if (shownScale > 1.05) {
+    lines.push(`render  draft at 1/${shownScale.toFixed(1)} resolution`);
+  }
   hud.textContent = lines.join('\n');
 }
 
@@ -273,11 +361,11 @@ function showError(err: unknown) {
 }
 
 let toastTimer = 0;
-function toast(msg: string) {
+function toast(msg: string, ms = 1800) {
   toastEl.textContent = msg;
   toastEl.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = window.setTimeout(() => (toastEl.hidden = true), 1800);
+  toastTimer = window.setTimeout(() => (toastEl.hidden = true), ms);
 }
 
 // ---------------------------------------------------------------- URL state
@@ -373,17 +461,22 @@ const panel = new Panel(state, ui, {
       toast('Could not copy; the link is in the address bar');
     }
   },
-  onSaveBookmark: () => {
+  onSaveBookmark: async () => {
     const suggested = `${state.julia ? 'Julia' : formulaInfo(state.formula).label.split('  ')[0]} ${currentZoom().toExponential(1)}x`;
     const name = prompt('Bookmark name', suggested);
     if (name === null) return;
-    // Redraw without the Julia preview so it doesn't end up in the thumbnail.
-    renderMain(ui.antialias);
-    const thumb = makeThumbnail(canvas);
-    renderPreview();
-    panel.setBookmarks(addBookmark(name || suggested, encodeState(state), thumb));
-    toast('Bookmark saved');
+    const hash = encodeState(state);
+    const w = 160;
+    const h = Math.max(1, Math.round((w * canvas.height) / canvas.width));
+    try {
+      const image = await renderStill(w, h, ui.antialias);
+      panel.setBookmarks(addBookmark(name || suggested, hash, image ? makeThumbnail(image) : ''));
+      toast('Bookmark saved');
+    } catch (err) {
+      showError(err);
+    }
   },
+  onExport: exportPng,
   onOpenBookmark: (b) => {
     history.replaceState(null, '', `#${b.hash}`);
     applyHash(b.hash);
@@ -393,6 +486,82 @@ const panel = new Panel(state, ui, {
   },
 });
 panel.setBookmarks(loadBookmarks());
+
+// ---------------------------------------------------------------- export
+
+/**
+ * Render the current view as a w x h image, band by band (see renderImage).
+ * Returns null if cancelled.
+ */
+function renderStill(
+  w: number,
+  h: number,
+  aa: number,
+  onProgress?: (done: number) => void,
+  isCancelled?: () => boolean,
+): Promise<ImageData | null> {
+  const center: [number, number] = [state.view.cx, state.view.cy];
+  const upp = unitsPerPixel(state.view, w, h);
+  const params = escapeParams({ aa, double: wantsDouble(ui.precision, center[0], center[1], upp) });
+  return renderImage(gl, renderer, { width: w, height: h, params, center, upp, palette, cost, onProgress, isCancelled });
+}
+
+function exportSize(): [number, number] {
+  if (ui.exportSize === 'screen') return [canvas.width, canvas.height];
+  const [w, h] = ui.exportSize.split('x').map(Number);
+  return [w, h];
+}
+
+function exportFilename(): string {
+  const d = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  return `zfractal-${state.formula}${state.julia ? '-julia' : ''}-${stamp}.png`;
+}
+
+let exporting = false;
+
+async function exportPng() {
+  if (exporting) return;
+  const [w, h] = exportSize();
+  const maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+  if (w > maxSize || h > maxSize) {
+    toast(`This GPU can't render images wider than ${maxSize} pixels`, 4000);
+    return;
+  }
+  exporting = true;
+  let cancelled = false;
+  progressCancel.onclick = () => (cancelled = true);
+  const show = (text: string, done: number) => {
+    progressText.textContent = text;
+    progressBar.style.width = `${(100 * done).toFixed(1)}%`;
+  };
+  show(`Rendering ${w}×${h}…`, 0);
+  progressEl.hidden = false;
+  try {
+    const t0 = performance.now();
+    const image = await renderStill(
+      w,
+      h,
+      ui.exportAA,
+      (done) => show(`Rendering ${w}×${h}… ${Math.floor(100 * done)}%`, done),
+      () => cancelled,
+    );
+    if (!image) {
+      toast('Export cancelled');
+      return;
+    }
+    show('Saving PNG…', 1);
+    await downloadPng(image, exportFilename());
+    toast(`Exported ${w}×${h} in ${((performance.now() - t0) / 1000).toFixed(1)} s`, 3000);
+  } catch (err) {
+    console.error(err);
+    toast(`Export failed: ${err instanceof Error ? err.message : String(err)}`, 6000);
+  } finally {
+    exporting = false;
+    progressEl.hidden = true;
+  }
+}
 
 // ---------------------------------------------------------------- color animation
 

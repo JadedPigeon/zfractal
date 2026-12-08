@@ -48,3 +48,33 @@ test('app loads and renders without errors', async ({ page }) => {
 
   expect(errors).toEqual([]);
 });
+
+test('Export PNG downloads a screen-size PNG', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+
+  await page.goto('/');
+  await expect(page.locator('#hud')).toContainText('zoom');
+  await page.getByText('Export', { exact: true }).click(); // open the folder
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: 'Export PNG' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toMatch(/^zfractal-mandelbrot-\d{8}-\d{6}\.png$/);
+
+  const stream = await download.createReadStream();
+  const chunks: Uint8Array[] = [];
+  for await (const c of stream) chunks.push(c as Uint8Array);
+  const png = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  chunks.reduce((at, c) => (png.set(c, at), at + c.length), 0);
+  expect(String.fromCharCode(...png.subarray(1, 4))).toBe('PNG');
+  // Width and height sit at bytes 16-23 of the IHDR chunk.
+  const header = new DataView(png.buffer);
+  const size = page.viewportSize()!;
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
+  expect(header.getUint32(16)).toBe(Math.round(size.width * dpr));
+  expect(header.getUint32(20)).toBe(Math.round(size.height * dpr));
+  await expect(page.locator('#progress')).toBeHidden();
+
+  expect(errors).toEqual([]);
+});

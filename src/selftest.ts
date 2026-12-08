@@ -7,6 +7,7 @@ import { createPaletteTexture } from './color/palette';
 import { COLORINGS, type Coloring, defaultState } from './core/state';
 import { unitsPerPixel } from './core/view';
 import { DF_GUARDS, DF_TOL, ORBIT_TOL, probeDf64 } from './render/df64probe';
+import { CostModel, renderImage } from './render/progressive';
 import { type EscapeParams, EscapeRenderer, supportsDouble } from './fractals/escape/escapeRenderer';
 import { FORMULAS, type FormulaKey, JULIA_HOME, formulaInfo } from './fractals/escape/formulas';
 
@@ -74,10 +75,12 @@ function finish() {
 }
 
 /** Run `fn`, timing it and turning exceptions into failures. */
-async function test(name: string, fn: () => string | { skip: string }) {
+type Outcome = string | { skip: string };
+
+async function test(name: string, fn: () => Outcome | Promise<Outcome>) {
   const t0 = performance.now();
   try {
-    const out = fn();
+    const out = await fn();
     const ms = performance.now() - t0;
     if (typeof out === 'string') record(name, 'pass', out, ms);
     else record(name, 'skip', out.skip, ms);
@@ -263,6 +266,45 @@ async function run(gl: WebGL2RenderingContext, dfGuard: number | null) {
     if (maxDiff > RECOLOR_TOLERANCE) fail(`offset copy differs by ${maxDiff}`);
     return `max difference ${maxDiff}`;
   });
+
+  for (const double of [false, true]) {
+    const name = `banded render (export, sharpening) matches one-shot render, ${double ? 'double' : 'single'}`;
+    await test(name, async () => {
+      const { params, center, upp } = setup('mandelbrot', false, 'smooth', 2);
+      params.double = double;
+      if (double && !renderer.usesDouble(params)) return { skip: 'no working df64 on this GPU' };
+      renderer.render(params, center, upp, { x: 0, y: 0, w: W, h: H }, palette);
+      checkGl();
+      const whole = read();
+      // A tiny time budget forces many thin bands.
+      let bands = 0;
+      const image = await renderImage(gl, renderer, {
+        width: W,
+        height: H,
+        params,
+        center,
+        upp,
+        palette,
+        cost: new CostModel(),
+        targetMs: 0.01,
+        onProgress: () => bands++,
+      });
+      checkGl();
+      if (!image) fail('render was cancelled');
+      if (bands < 3) fail(`expected several bands, got ${bands}`);
+      // ImageData rows run top-down, GL rows bottom-up.
+      let maxDiff = 0;
+      for (let y = 0; y < H; y++) {
+        for (let i = 0; i < W * 4; i++) {
+          const a = whole[y * W * 4 + i];
+          const b = image.data[(H - 1 - y) * W * 4 + i];
+          maxDiff = Math.max(maxDiff, Math.abs(a - b));
+        }
+      }
+      if (maxDiff > RECOLOR_TOLERANCE) fail(`banded image differs by up to ${maxDiff}`);
+      return `${bands} bands, max difference ${maxDiff}`;
+    });
+  }
 }
 
 // ---------------------------------------------------------------- df64 precision

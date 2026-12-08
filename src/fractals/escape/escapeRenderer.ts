@@ -101,17 +101,21 @@ export class EscapeRenderer {
   }
 
   /**
-   * Draw into `rect` of the current framebuffer. `center` is the complex point
-   * at the rect's middle; `upp` is complex units per device pixel.
+   * Draw the picture whose frame is `frame` (in the current framebuffer's
+   * pixels; it may extend past the framebuffer's edges). `center` is the
+   * complex point at the frame's middle; `upp` is complex units per pixel.
+   * By default the whole frame is drawn; `viewport` limits drawing to part
+   * of it, e.g. one band of a big image.
    */
   render(
     params: EscapeParams,
     center: [number, number],
     upp: number,
-    rect: Rect,
+    frame: Rect,
     palette: WebGLTexture,
+    viewport: Rect = frame,
   ): void {
-    this.draw(params, center, upp, rect, palette, false);
+    this.draw(params, center, upp, frame, palette, false, viewport);
   }
 
   /** True if this GPU can render to float textures, which recoloring needs. */
@@ -191,16 +195,18 @@ export class EscapeRenderer {
     params: EscapeParams,
     center: [number, number],
     upp: number,
-    rect: Rect,
+    frame: Rect,
     palette: WebGLTexture | null,
     values: boolean,
+    viewport: Rect = frame,
   ): void {
     const { gl } = this;
     const { prog, u } = this.program(params, values);
-    gl.viewport(rect.x, rect.y, rect.w, rect.h);
+    gl.viewport(viewport.x, viewport.y, viewport.w, viewport.h);
     gl.useProgram(prog);
-    gl.uniform2f(u('u_origin'), rect.x, rect.y);
-    gl.uniform2f(u('u_resolution'), rect.w, rect.h);
+    // The shader maps pixels through the frame, independent of the viewport.
+    gl.uniform2f(u('u_origin'), frame.x, frame.y);
+    gl.uniform2f(u('u_resolution'), frame.w, frame.h);
     gl.uniform2f(u('u_center'), center[0], center[1]);
     gl.uniform4f(u('u_centerDF'), ...split64(center[0]), ...split64(center[1]));
     gl.uniform4f(u('u_cDF'), ...split64(params.c[0]), ...split64(params.c[1]));

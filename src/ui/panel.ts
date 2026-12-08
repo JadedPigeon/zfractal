@@ -21,6 +21,10 @@ export interface UiOptions {
   animateFps: number;
   /** Number precision for iterating: auto switches to double when zoomed in. */
   precision: PrecisionMode;
+  /** PNG export size: 'screen' or 'WIDTHxHEIGHT'. */
+  exportSize: string;
+  /** Anti-aliasing for PNG export (samples per pixel side). */
+  exportAA: number;
 }
 
 export type ChangeKind = 'formula' | 'julia' | 'coloring' | 'palette' | 'stops' | 'params' | 'ui' | 'animate';
@@ -32,6 +36,7 @@ export interface PanelCallbacks {
   onSaveBookmark: () => void;
   onOpenBookmark: (b: Bookmark) => void;
   onDeleteBookmark: (b: Bookmark) => void;
+  onExport: () => void;
 }
 
 export class Panel {
@@ -147,6 +152,23 @@ export class Panel {
       .onChange(() => cb.onChange('ui'));
     view.add({ reset: cb.onResetView }, 'reset').name('Reset view (R)');
     view.add({ copy: cb.onCopyLink }, 'copy').name('Copy link');
+
+    // ---- Export
+    const exp = gui.addFolder('Export');
+    exp
+      .add(ui, 'exportSize', {
+        'Screen size': 'screen',
+        '1920×1080 (HD)': '1920x1080',
+        '2560×1440': '2560x1440',
+        '3840×2160 (4K)': '3840x2160',
+        '7680×4320 (8K)': '7680x4320',
+      })
+      .name('Size');
+    exp
+      .add(ui, 'exportAA', { Off: 1, '2×2': 2, '3×3': 3, '4×4': 4 })
+      .name('Anti-aliasing');
+    exp.add({ export: cb.onExport }, 'export').name('Export PNG');
+    exp.close();
 
     // ---- Bookmarks
     const marks = gui.addFolder('Bookmarks');

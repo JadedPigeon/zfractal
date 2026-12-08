@@ -38,11 +38,11 @@ export function removeBookmark(id: string): Bookmark[] {
   return list;
 }
 
-/** Scale a canvas down to a JPEG data URL, keeping the aspect ratio. */
-export function makeThumbnail(source: HTMLCanvasElement, width = 160): string {
+/** Encode a small rendered image as a JPEG data URL. */
+export function makeThumbnail(image: ImageData): string {
   const t = document.createElement('canvas');
-  t.width = width;
-  t.height = Math.max(1, Math.round((width * source.height) / source.width));
-  t.getContext('2d')!.drawImage(source, 0, 0, t.width, t.height);
+  t.width = image.width;
+  t.height = image.height;
+  t.getContext('2d')!.putImageData(image, 0, 0);
   return t.toDataURL('image/jpeg', 0.8);
 }
